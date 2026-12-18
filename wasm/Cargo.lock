@@ -54,6 +54,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bip39"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4559bb9225f8401dcea601cf8dc9ed81ea0dadd9cf7755fdefdd93ef7961e19e"
+dependencies = [
+ "bitcoin_hashes",
+ "serde",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "bitcoin_hashes"
 version = "0.14.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -494,7 +505,7 @@ version = "0.1.0"
 source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
 dependencies = [
  "base64",
- "bip39",
+ "bip39 2.2.2",
  "blake3",
  "chacha20poly1305",
  "hex",
@@ -529,7 +540,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "base64",
- "bip39",
+ "bip39 3.0.0",
  "blake3",
  "chacha20poly1305",
  "fips204",
