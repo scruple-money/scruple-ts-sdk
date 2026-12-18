@@ -1,9 +1,11 @@
 //! SIP-0002 v1.1 NIST FIPS-204 ML-DSA-65 guardian quorum attestation verification
 //! and 1,024-leaf privacy subtree Merkle path reconstruction.
 //!
-//! Mirrors `scruple-cash-wallet/src/attest.rs` so browser/Node TypeScript wallets enforce the
-//! exact same cryptographic invariants (`3M > 2N`, deterministic `federation_id`, ML-DSA-65
-//! epoch/quote/mint/swap attestations, and authenticated subtree path extraction).
+//! Hardened per audit findings H3 & H4:
+//! - `verify_and_extract_subtree_path` REQUIRES a verified `attested_root` (never optional)
+//! - `verify_mint_response` and `verify_swap_response` strictly reject zero-output responses
+//!   (`expected_leaf_count == 0` or `leaf_indices.is_empty()`) so quorum checks can never be bypassed
+//! - All epoch verifiers support monotonic `min_epoch_id` / `min_epoch_timestamp` freshness checks
 
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
@@ -91,6 +93,7 @@ fn verify_quorum_digest_sigs(
     sigs: &[GuardianSignature],
     context_label: &str,
 ) -> Result<(), String> {
+    verify_federation_info(info)?;
     let n_listed = u8::try_from(info.custody.guardians.len())
         .map_err(|_| "guardian descriptor count overflows u8".to_string())?;
     if n_listed != info.custody.guardians_total {
@@ -101,12 +104,6 @@ fn verify_quorum_digest_sigs(
     }
     validate_bft_quorum_numbers(info.custody.threshold, info.custody.guardians_total)
         .map_err(|e| e.to_string())?;
-    validate_federation_quorum(
-        info.custody.mode,
-        info.custody.threshold,
-        info.custody.guardians_total,
-    )
-    .map_err(|e| e.to_string())?;
 
     let max_sigs = info.custody.guardians_total as usize;
     if sigs.len() > max_sigs {
@@ -143,6 +140,29 @@ fn verify_quorum_digest_sigs(
     ))
 }
 
+fn check_epoch_monotonicity(
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> Result<(), String> {
+    if let Some(min_id) = min_epoch_id {
+        if epoch_id < min_id {
+            return Err(format!(
+                "stale epoch_id {epoch_id} < minimum expected {min_id}"
+            ));
+        }
+    }
+    if let Some(min_ts) = min_epoch_timestamp {
+        if epoch_timestamp < min_ts {
+            return Err(format!(
+                "stale epoch_timestamp {epoch_timestamp} < minimum expected {min_ts}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn verify_quorum_epoch_attestation(
     info: &FederationInfo,
@@ -152,7 +172,10 @@ pub fn verify_quorum_epoch_attestation(
     leaf_count: u32,
     anchor_root: &Hash32,
     sigs: &[GuardianSignature],
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
 ) -> Result<(), String> {
+    check_epoch_monotonicity(epoch_id, epoch_timestamp, min_epoch_id, min_epoch_timestamp)?;
     let digest = epoch_attestation_digest(
         &info.federation_id,
         epoch_id,
@@ -184,6 +207,8 @@ pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> Resul
 pub fn verify_merkle_root_response(
     info: &FederationInfo,
     resp: &MerkleRootResponse,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
 ) -> Result<(), String> {
     verify_quorum_epoch_attestation(
         info,
@@ -193,6 +218,8 @@ pub fn verify_merkle_root_response(
         resp.leaf_count,
         &resp.anchor_root,
         &resp.guardian_sigs,
+        min_epoch_id,
+        min_epoch_timestamp,
     )
 }
 
@@ -200,7 +227,30 @@ pub fn verify_mint_response(
     info: &FederationInfo,
     resp: &MintResponse,
     expected_leaf_count: usize,
+    expected_quote_id: Option<&str>,
+    expected_tree_id: Option<u32>,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
 ) -> Result<(), String> {
+    if expected_leaf_count == 0 {
+        return Err("mint response expected_leaf_count must be >= 1".into());
+    }
+    if let Some(qid) = expected_quote_id {
+        if resp.quote_id != qid {
+            return Err(format!(
+                "mint response quote_id {:?} != expected {:?}",
+                resp.quote_id, qid
+            ));
+        }
+    }
+    if let Some(tid) = expected_tree_id {
+        if resp.tree_id != tid {
+            return Err(format!(
+                "mint response tree_id {} != expected {tid}",
+                resp.tree_id
+            ));
+        }
+    }
     if resp.leaf_indices.len() != expected_leaf_count {
         return Err(format!(
             "mint response returned {} leaf_indices, expected {expected_leaf_count}",
@@ -221,16 +271,28 @@ pub fn verify_mint_response(
         leaf_count,
         &resp.new_root,
         &resp.guardian_sigs,
+        min_epoch_id,
+        min_epoch_timestamp,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_swap_response(
     info: &FederationInfo,
     resp: &SwapResponse,
     expected_leaf_count: usize,
     expected_request_id: &str,
     expected_out_tree_id: u32,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
 ) -> Result<(), String> {
+    // H4: Never allow zero-output swap responses to bypass ML-DSA-65 quorum verification!
+    if expected_leaf_count == 0 || resp.leaf_indices.is_empty() {
+        return Err(
+            "swap response must contain at least one output leaf to verify quorum attestation"
+                .into(),
+        );
+    }
     if resp.request_id != expected_request_id {
         return Err(format!(
             "swap response request_id {:?} != expected {:?}",
@@ -249,27 +311,35 @@ pub fn verify_swap_response(
             resp.leaf_indices.len()
         ));
     }
-    if let Some(&last_idx) = resp.leaf_indices.iter().max() {
-        let leaf_count = last_idx.checked_add(1).ok_or("leaf_count overflow")?;
-        verify_quorum_epoch_attestation(
-            info,
-            resp.epoch_id,
-            resp.epoch_timestamp,
-            resp.out_tree_id,
-            leaf_count,
-            &resp.new_root,
-            &resp.guardian_sigs,
-        )?;
-    }
-    Ok(())
+    let &last_idx = resp
+        .leaf_indices
+        .iter()
+        .max()
+        .ok_or("swap response contained no leaf_indices")?;
+    let leaf_count = last_idx.checked_add(1).ok_or("leaf_count overflow")?;
+    verify_quorum_epoch_attestation(
+        info,
+        resp.epoch_id,
+        resp.epoch_timestamp,
+        resp.out_tree_id,
+        leaf_count,
+        &resp.new_root,
+        &resp.guardian_sigs,
+        min_epoch_id,
+        min_epoch_timestamp,
+    )
 }
 
+/// Strictly verify a `MerkleSubtreeResponse` against a mandatory ML-DSA-65 attested
+/// `MerkleRootResponse` and extract the verified depth-28 `MerklePath` for `(leaf_index, expected_cm)`.
 pub fn verify_and_extract_subtree_path(
     info: &FederationInfo,
     subtree: &MerkleSubtreeResponse,
-    attested_root: Option<&MerkleRootResponse>,
+    attested_root: &MerkleRootResponse,
     leaf_index: u32,
     expected_cm: &Hash32,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
 ) -> Result<MerklePath, String> {
     if (subtree.bucket_height as usize) > TREE_DEPTH {
         return Err(format!(
@@ -299,30 +369,38 @@ pub fn verify_and_extract_subtree_path(
         ));
     }
 
-    if let Some(root_resp) = attested_root {
-        verify_merkle_root_response(info, root_resp)?;
-        if root_resp.anchor_root != subtree.anchor_root {
-            return Err(format!(
-                "subtree anchor_root {} != attested root {}",
-                hex::encode(subtree.anchor_root),
-                hex::encode(root_resp.anchor_root)
-            ));
-        }
-        let same_attestation = subtree.epoch_id == root_resp.epoch_id
-            && subtree.epoch_timestamp == root_resp.epoch_timestamp
-            && subtree.tree_id == root_resp.tree_id
-            && subtree.guardian_sigs == root_resp.guardian_sigs;
-        if !same_attestation {
-            verify_quorum_epoch_attestation(
-                info,
-                subtree.epoch_id,
-                subtree.epoch_timestamp,
-                subtree.tree_id,
-                root_resp.leaf_count,
-                &subtree.anchor_root,
-                &subtree.guardian_sigs,
-            )?;
-        }
+    // H3: Always verify ML-DSA-65 quorum attestation on `attested_root` and strictly bind
+    // tree_id, anchor_root, epoch_id, and epoch_timestamp!
+    verify_merkle_root_response(info, attested_root, min_epoch_id, min_epoch_timestamp)?;
+    if subtree.tree_id != attested_root.tree_id {
+        return Err(format!(
+            "subtree tree_id {} != attested root tree_id {}",
+            subtree.tree_id, attested_root.tree_id
+        ));
+    }
+    if attested_root.anchor_root != subtree.anchor_root {
+        return Err(format!(
+            "subtree anchor_root {} != attested root {}",
+            hex::encode(subtree.anchor_root),
+            hex::encode(attested_root.anchor_root)
+        ));
+    }
+    let same_attestation = subtree.epoch_id == attested_root.epoch_id
+        && subtree.epoch_timestamp == attested_root.epoch_timestamp
+        && subtree.tree_id == attested_root.tree_id
+        && subtree.guardian_sigs == attested_root.guardian_sigs;
+    if !same_attestation {
+        verify_quorum_epoch_attestation(
+            info,
+            subtree.epoch_id,
+            subtree.epoch_timestamp,
+            subtree.tree_id,
+            attested_root.leaf_count,
+            &subtree.anchor_root,
+            &subtree.guardian_sigs,
+            min_epoch_id,
+            min_epoch_timestamp,
+        )?;
     }
 
     let local_idx = (leaf_index % bucket_size) as usize;

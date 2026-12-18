@@ -205,6 +205,11 @@ export class ChromeStorageAdapter implements StorageAdapter {
 /**
  * Decorator wrapping any `StorageAdapter` with Scruple's standard Argon2id + ChaCha20-Poly1305
  * `WalletFileEnvelope` v1 encryption so secrets are never persisted in plaintext.
+ *
+ * Security invariants (H2):
+ * - Strictly rejects plaintext (`encrypted: false`) envelopes on `get()`.
+ * - Binds the storage slot `key` into the ChaCha20-Poly1305 AEAD AAD so ciphertext from one
+ *   storage slot cannot be replayed into another.
  */
 export class EncryptedStorageAdapter implements StorageAdapter {
   constructor(
@@ -220,7 +225,7 @@ export class EncryptedStorageAdapter implements StorageAdapter {
     const raw = await this.inner.get(key);
     if (raw === null) return null;
     try {
-      return await decryptWalletEnvelope(raw, this.passphrase);
+      return await decryptWalletEnvelope(raw, this.passphrase, key);
     } catch (err) {
       throw new StorageError(`Failed to decrypt stored key "${key}"`, err);
     }
@@ -228,7 +233,7 @@ export class EncryptedStorageAdapter implements StorageAdapter {
 
   async set(key: string, value: string): Promise<void> {
     try {
-      const envelope = await encryptWalletEnvelope(value, this.passphrase);
+      const envelope = await encryptWalletEnvelope(value, this.passphrase, key);
       await this.inner.set(key, envelope);
     } catch (err) {
       throw new StorageError(`Failed to encrypt and store key "${key}"`, err);

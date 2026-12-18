@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${SCRIPT_DIR}/../src/wasm/pkg"
 
 cd "${SCRIPT_DIR}"
-cargo build --target wasm32-unknown-unknown --release
+cargo build --locked --target wasm32-unknown-unknown --release
 
 mkdir -p "${OUT_DIR}"
 wasm-bindgen \

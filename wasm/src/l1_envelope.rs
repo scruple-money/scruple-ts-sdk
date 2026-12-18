@@ -1,6 +1,8 @@
 //! Scruple `WalletFileEnvelope` v1 encryption & decryption (Argon2id + ChaCha20-Poly1305).
 //!
 //! 100% compatible with `scruple` desktop, `scruple-android`, and `scruple-chrome` wallet files.
+//! Enforces strict anti-downgrade rules: encrypted decryption paths REJECT `encrypted: false`
+//! envelopes and optionally bind a storage slot/context identifier into the AEAD AAD.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
@@ -38,6 +40,8 @@ pub struct WalletFileEnvelopeRaw {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ciphertext_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet: Option<serde_json::Value>,
 }
 
@@ -47,8 +51,14 @@ fn build_envelope_aad(
     t_cost: u32,
     p_cost: u32,
     salt_hex: &str,
+    storage_context: Option<&str>,
 ) -> String {
-    format!("scruple-wallet-v{version}:argon2id:{m_cost}:{t_cost}:{p_cost}:{salt_hex}")
+    match storage_context {
+        Some(ctx) if !ctx.is_empty() => {
+            format!("scruple-wallet-v{version}:argon2id:{m_cost}:{t_cost}:{p_cost}:{salt_hex}:ctx:{ctx}")
+        }
+        _ => format!("scruple-wallet-v{version}:argon2id:{m_cost}:{t_cost}:{p_cost}:{salt_hex}"),
+    }
 }
 
 fn derive_argon2id_key(
@@ -68,11 +78,14 @@ fn derive_argon2id_key(
     Ok(key)
 }
 
-pub fn encrypt_wallet_envelope(wallet_json: &str, passphrase: &str) -> Result<String, String> {
+pub fn encrypt_wallet_envelope(
+    wallet_json: &str,
+    passphrase: &str,
+    storage_context: Option<&str>,
+) -> Result<String, String> {
     if passphrase.is_empty() {
         return Err("passphrase cannot be empty".into());
     }
-    // Validate that input is valid JSON before encrypting.
     let _: serde_json::Value =
         serde_json::from_str(wallet_json).map_err(|e| format!("invalid wallet JSON: {e}"))?;
 
@@ -91,12 +104,14 @@ pub fn encrypt_wallet_envelope(wallet_json: &str, passphrase: &str) -> Result<St
 
     let salt_hex = hex::encode(salt);
     let nonce_hex = hex::encode(nonce_bytes);
+    let normalized_ctx = storage_context.filter(|c| !c.is_empty());
     let aad = build_envelope_aad(
         WALLET_FORMAT_VERSION,
         ARGON2_M_COST,
         ARGON2_T_COST,
         ARGON2_P_COST,
         &salt_hex,
+        normalized_ctx,
     );
 
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&*derived_key));
@@ -121,13 +136,25 @@ pub fn encrypt_wallet_envelope(wallet_json: &str, passphrase: &str) -> Result<St
         salt_hex: Some(salt_hex),
         nonce_hex: Some(nonce_hex),
         ciphertext_hex: Some(hex::encode(ciphertext)),
+        storage_context: normalized_ctx.map(|s| s.to_string()),
         wallet: None,
     };
 
     serde_json::to_string_pretty(&env).map_err(|e| format!("envelope serialization failed: {e}"))
 }
 
-pub fn decrypt_wallet_envelope(envelope_json: &str, passphrase: &str) -> Result<String, String> {
+/// Strictly decrypt an Argon2id + ChaCha20-Poly1305 encrypted `WalletFileEnvelope` v1.
+///
+/// Always REJECTS plaintext (`encrypted: false`) envelopes (H2 anti-downgrade) and verifies
+/// `expected_storage_context` inside the AEAD AAD when provided.
+pub fn decrypt_encrypted_wallet_envelope(
+    envelope_json: &str,
+    passphrase: &str,
+    expected_storage_context: Option<&str>,
+) -> Result<String, String> {
+    if passphrase.is_empty() {
+        return Err("passphrase cannot be empty for encrypted wallet envelope".into());
+    }
     let env: WalletFileEnvelopeRaw =
         serde_json::from_str(envelope_json).map_err(|e| format!("invalid envelope JSON: {e}"))?;
     if env.version != WALLET_FORMAT_VERSION {
@@ -137,11 +164,19 @@ pub fn decrypt_wallet_envelope(envelope_json: &str, passphrase: &str) -> Result<
         ));
     }
     if !env.encrypted {
-        let wallet = env
-            .wallet
-            .ok_or_else(|| "plaintext envelope missing wallet field".to_string())?;
-        return serde_json::to_string(&wallet)
-            .map_err(|e| format!("wallet serialization failed: {e}"));
+        return Err(
+            "refusing plaintext wallet envelope (encrypted: false) in encrypted decryption path"
+                .into(),
+        );
+    }
+
+    let expected_ctx = expected_storage_context.filter(|c| !c.is_empty());
+    let declared_ctx = env.storage_context.as_deref().filter(|c| !c.is_empty());
+    if expected_ctx != declared_ctx {
+        return Err(
+            "wallet envelope storage context mismatch (possible cross-slot ciphertext replay)"
+                .into(),
+        );
     }
 
     if env.kdf.as_deref() != Some("argon2id") {
@@ -150,7 +185,6 @@ pub fn decrypt_wallet_envelope(envelope_json: &str, passphrase: &str) -> Result<
     let m_cost = env.kdf_m_cost.ok_or("missing kdf_m_cost")?;
     let t_cost = env.kdf_t_cost.ok_or("missing kdf_t_cost")?;
     let p_cost = env.kdf_p_cost.ok_or("missing kdf_p_cost")?;
-    // DoS cap matching scruple desktop/android: <= 256 MiB, <= 16 iterations, <= 16 threads.
     if m_cost == 0 || m_cost > 262_144 || t_cost == 0 || t_cost > 16 || p_cost == 0 || p_cost > 16 {
         return Err("Argon2id parameters out of safe bounds".into());
     }
@@ -163,6 +197,9 @@ pub fn decrypt_wallet_envelope(envelope_json: &str, passphrase: &str) -> Result<
         .ok_or("missing ciphertext_hex")?;
 
     let salt = hex::decode(salt_hex).map_err(|_| "invalid salt_hex")?;
+    if salt.len() != SALT_LEN {
+        return Err("invalid salt length".into());
+    }
     let nonce_bytes = hex::decode(nonce_hex).map_err(|_| "invalid nonce_hex")?;
     if nonce_bytes.len() != NONCE_LEN {
         return Err("invalid nonce length".into());
@@ -170,7 +207,7 @@ pub fn decrypt_wallet_envelope(envelope_json: &str, passphrase: &str) -> Result<
     let ciphertext = hex::decode(ciphertext_hex).map_err(|_| "invalid ciphertext_hex")?;
 
     let derived_key = derive_argon2id_key(passphrase.as_bytes(), &salt, m_cost, t_cost, p_cost)?;
-    let aad = build_envelope_aad(env.version, m_cost, t_cost, p_cost, salt_hex);
+    let aad = build_envelope_aad(env.version, m_cost, t_cost, p_cost, salt_hex, expected_ctx);
 
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&*derived_key));
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -184,10 +221,34 @@ pub fn decrypt_wallet_envelope(envelope_json: &str, passphrase: &str) -> Result<
                 },
             )
             .map_err(|_| {
-                "decryption failed (wrong passphrase or corrupted wallet envelope)".to_string()
+                "decryption failed (wrong passphrase, mismatched context, or corrupted wallet envelope)"
+                    .to_string()
             })?,
     );
 
     String::from_utf8(plaintext.to_vec())
         .map_err(|_| "decrypted wallet payload is not valid UTF-8".to_string())
+}
+
+/// Explicitly parse an unencrypted (`encrypted: false`) `WalletFileEnvelope` v1.
+/// Rejects encrypted envelopes so callers must always explicitly choose encrypted vs plaintext import.
+pub fn parse_plaintext_wallet_envelope(envelope_json: &str) -> Result<String, String> {
+    let env: WalletFileEnvelopeRaw =
+        serde_json::from_str(envelope_json).map_err(|e| format!("invalid envelope JSON: {e}"))?;
+    if env.version != WALLET_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported wallet envelope version {} (expected {WALLET_FORMAT_VERSION})",
+            env.version
+        ));
+    }
+    if env.encrypted {
+        return Err(
+            "wallet envelope is encrypted; use decrypt_encrypted_wallet_envelope with a passphrase"
+                .into(),
+        );
+    }
+    let wallet = env
+        .wallet
+        .ok_or_else(|| "plaintext envelope missing wallet field".to_string())?;
+    serde_json::to_string(&wallet).map_err(|e| format!("wallet serialization failed: {e}"))
 }

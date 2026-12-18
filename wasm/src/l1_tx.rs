@@ -1,14 +1,17 @@
 //! Scruple L1 canonical transaction binary codec, non-malleable txid/wtxid,
-//! reorg-safe sighash, single-sig/multisig verification, and Ownership-Proven FSS-RBF (`TxBump`).
+//! reorg-safe sighash, consensus-equivalent single-sig/multisig verification,
+//! and Ownership-Proven FSS-RBF (`TxBump`).
 //!
-//! Bit-for-bit compatible with `scruple/src/types.rs` and `scruple/src/codec.rs`.
+//! Bit-for-bit compatible with `scruple/src/types.rs`, `scruple/src/codec.rs`,
+//! and `scruple/src/chain.rs` (`validate_transaction`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scruple_cash_core::{
-    address_hash_from_pubkey, blake3_domain, multisig_address_hash, sign_message, verify_signature,
-    Decoder, Encoder, Hash32, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
-    MAX_MULTISIG_KEYS, PK_LEN, SIG_LEN,
+    address_hash_from_pubkey, blake3_domain, check_signature_hints_fast, is_supported_addr_version,
+    multisig_address_hash, sign_message, validate_public_key_curve, verify_signature, Decoder,
+    Encoder, Hash32, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, MAX_MULTISIG_KEYS,
+    PK_LEN, SIG_LEN,
 };
 
 pub const MAX_TX_IO: usize = 1_024;
@@ -100,6 +103,60 @@ impl TxAuth {
             Self::Multisig {
                 threshold, pubkeys, ..
             } => multisig_address_hash(*threshold, pubkeys).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Structural & canonical-ordering validation matching `scruple/src/types.rs::TxAuth::validate_structure`.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        match self {
+            Self::SingleSig { .. } => Ok(()),
+            Self::Multisig {
+                threshold,
+                pubkeys,
+                sigs,
+            } => {
+                if pubkeys.is_empty() || pubkeys.len() > MAX_MULTISIG_KEYS {
+                    return Err(format!(
+                        "multisig key count {} out of range 1..={MAX_MULTISIG_KEYS}",
+                        pubkeys.len()
+                    ));
+                }
+                if *threshold == 0 || (*threshold as usize) > pubkeys.len() {
+                    return Err(format!(
+                        "multisig threshold {threshold} out of range 1..={}",
+                        pubkeys.len()
+                    ));
+                }
+                for w in pubkeys.windows(2) {
+                    if w[0] >= w[1] {
+                        return Err(
+                            "multisig pubkeys must be strictly sorted ascending without duplicates"
+                                .into(),
+                        );
+                    }
+                }
+                if sigs.len() != *threshold as usize {
+                    return Err(format!(
+                        "multisig signature count {} != threshold {threshold}",
+                        sigs.len()
+                    ));
+                }
+                let n = pubkeys.len() as u8;
+                for (i, (signer_idx, _)) in sigs.iter().enumerate() {
+                    if *signer_idx >= n {
+                        return Err(format!(
+                            "multisig signer index {signer_idx} >= key count {n}"
+                        ));
+                    }
+                    if i > 0 && sigs[i - 1].0 >= *signer_idx {
+                        return Err(
+                            "multisig signer indices must be strictly sorted ascending without duplicates"
+                                .into(),
+                        );
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -195,8 +252,10 @@ impl TxAuth {
     }
 
     pub fn verify(&self, message: &[u8]) -> Result<(), String> {
+        self.validate_structure()?;
         match self {
             Self::SingleSig { pubkey, sig } => {
+                check_signature_hints_fast(pubkey, sig).map_err(|e| e.to_string())?;
                 verify_signature(pubkey, message, sig).map_err(|e| e.to_string())
             }
             Self::Multisig {
@@ -210,10 +269,14 @@ impl TxAuth {
                         sigs.len()
                     ));
                 }
+                for pk in pubkeys {
+                    validate_public_key_curve(pk).map_err(|e| e.to_string())?;
+                }
                 for (idx, sig) in sigs {
                     let pk = pubkeys
                         .get(*idx as usize)
                         .ok_or_else(|| format!("multisig signer index {idx} out of bounds"))?;
+                    check_signature_hints_fast(pk, sig).map_err(|e| e.to_string())?;
                     verify_signature(pk, message, sig).map_err(|e| e.to_string())?;
                 }
                 Ok(())
@@ -361,6 +424,129 @@ impl Transaction {
         }
         Ok(blake3_domain(b"scruple-sighash-v1", enc.as_slice()))
     }
+
+    /// Consensus-equivalent transaction & signature verification mirroring `scruple/src/chain.rs`.
+    ///
+    /// Enforces:
+    /// - Serialized size <= `MAX_TX_SIZE`
+    /// - Non-empty inputs & outputs (for normal txs) within `MAX_TX_IO`
+    /// - Strictly ascending `inputs` (no duplicate outpoints)
+    /// - Non-decreasing `outputs` with `amount > 0` and supported `addr_version`
+    /// - `inputs.len() == spent_utxos.len()` and `total_in >= total_out` (checked sums)
+    /// - Structural validation & strictly ascending `(addr_version, addr_hash)` order on `tx.auth`
+    /// - Exact 1-to-1 equality between `tx.auth` addresses and unique spent UTXO addresses
+    /// - Valid SQIsign Round-3 Level 1 signatures (and basis hints / multisig curve checks) over `sighash`
+    pub fn verify_consensus_signatures(&self, spent_utxos: &[Utxo]) -> Result<(), String> {
+        let raw_len = self.to_bytes().len();
+        if raw_len > MAX_TX_SIZE {
+            return Err(format!(
+                "tx size {raw_len} exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+            ));
+        }
+
+        if self.outputs.is_empty() || self.outputs.len() > MAX_TX_IO {
+            return Err(format!(
+                "invalid output count {} (expected 1..={MAX_TX_IO})",
+                self.outputs.len()
+            ));
+        }
+
+        let mut total_out: u64 = 0;
+        for (i, out) in self.outputs.iter().enumerate() {
+            if !is_supported_addr_version(out.addr_version) {
+                return Err(format!(
+                    "unsupported output addr_version {}",
+                    out.addr_version
+                ));
+            }
+            if out.amount == 0 {
+                return Err("output amount must be > 0".into());
+            }
+            if i > 0 && self.outputs[i - 1] > *out {
+                return Err("outputs must be canonically sorted non-decreasing".into());
+            }
+            total_out = total_out
+                .checked_add(out.amount)
+                .ok_or_else(|| "output sum overflow".to_string())?;
+        }
+
+        if self.is_coinbase() {
+            if !self.inputs.is_empty() || !self.auth.is_empty() || !spent_utxos.is_empty() {
+                return Err(
+                    "coinbase transaction must not carry inputs, auth, or spent UTXOs".into(),
+                );
+            }
+            return Ok(());
+        }
+
+        if self.inputs.is_empty() || self.inputs.len() > MAX_TX_IO {
+            return Err(format!(
+                "invalid input count {} (expected 1..={MAX_TX_IO})",
+                self.inputs.len()
+            ));
+        }
+        for w in self.inputs.windows(2) {
+            if w[0] >= w[1] {
+                return Err("inputs must be strictly sorted ascending without duplicates".into());
+            }
+        }
+        if self.inputs.len() != spent_utxos.len() {
+            return Err(format!(
+                "input count {} != spent_utxos count {}",
+                self.inputs.len(),
+                spent_utxos.len()
+            ));
+        }
+
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
+        let mut total_in: u64 = 0;
+        for u in spent_utxos {
+            if !is_supported_addr_version(u.output.addr_version) {
+                return Err(format!(
+                    "unsupported spent UTXO addr_version {}",
+                    u.output.addr_version
+                ));
+            }
+            total_in = total_in
+                .checked_add(u.output.amount)
+                .ok_or_else(|| "input sum overflow".to_string())?;
+            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
+        }
+
+        if total_in < total_out {
+            return Err(format!(
+                "insufficient input value ({total_in} < {total_out})"
+            ));
+        }
+
+        if self.auth.is_empty() {
+            return Err("non-coinbase transaction must contain at least one auth entry".into());
+        }
+
+        let mut auth_addrs: Vec<(u8, Hash32)> = Vec::with_capacity(self.auth.len());
+        for a in &self.auth {
+            a.validate_structure()?;
+            auth_addrs.push((a.addr_version(), a.addr_hash()?));
+        }
+        for w in auth_addrs.windows(2) {
+            if w[0] >= w[1] {
+                return Err(
+                    "auth entries must be strictly sorted ascending by (addr_version, addr_hash)"
+                        .into(),
+                );
+            }
+        }
+        let expected_addrs: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
+        if auth_addrs != expected_addrs {
+            return Err("auth entries do not match spent UTXO addresses 1-to-1".into());
+        }
+
+        let sighash = self.sighash(spent_utxos)?;
+        for a in &self.auth {
+            a.verify(&sighash)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn rbf_shrink_sighash(old_txid: &Hash32, new_txid: &Hash32) -> Hash32 {
@@ -433,10 +619,6 @@ pub struct SingleSigInputSpec {
 }
 
 /// Build, canonically sort, and sign a single-sig v1 Scruple transaction.
-///
-/// Automatically sorts `inputs` strictly ascending by `OutPoint`, `outputs` non-decreasing,
-/// deduplicates signers by `(addr_version, addr_hash)` sorted ascending, computes the
-/// reorg-safe sighash, and verifies the resulting size & fee bounds.
 pub fn build_and_sign_single_sig_tx(
     mut inputs_spec: Vec<SingleSigInputSpec>,
     mut outputs: Vec<Output>,
@@ -451,7 +633,6 @@ pub fn build_and_sign_single_sig_tx(
         return Err("input or output count exceeds MAX_TX_IO".into());
     }
 
-    // Sort inputs strictly ascending by OutPoint and reject duplicates.
     inputs_spec.sort_by_key(|i| i.outpoint);
     for w in inputs_spec.windows(2) {
         if w[0].outpoint == w[1].outpoint {
@@ -459,9 +640,14 @@ pub fn build_and_sign_single_sig_tx(
         }
     }
 
-    // Validate output amounts and sort outputs canonically.
     let mut total_out: u64 = 0;
     for o in &outputs {
+        if !is_supported_addr_version(o.addr_version) {
+            return Err(format!(
+                "unsupported output addr_version {}",
+                o.addr_version
+            ));
+        }
         if o.amount == 0 {
             return Err("output amount must be > 0".into());
         }
@@ -507,7 +693,6 @@ pub fn build_and_sign_single_sig_tx(
     };
 
     let sighash = tx.sighash(&spent_utxos)?;
-    // BTreeMap iterates in strictly ascending order of `(addr_version, addr_hash)`.
     for ((_, _), (pubkey, sk)) in unique_signers {
         let sig = sign_message(&sk, &sighash).map_err(|e| format!("SQIsign sign failed: {e}"))?;
         tx.auth.push(TxAuth::SingleSig { pubkey, sig });

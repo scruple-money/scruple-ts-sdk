@@ -3,9 +3,21 @@
  * - Stateless HTTP (`POST /`) — works everywhere (`fetch`)
  * - Stateful WebSocket (`GET /ws`) — supports batching + push subscriptions
  *   (`blockchain.headers.subscribe`, `blockchain.address.subscribe`, `blockchain.dsproof.subscribe`)
+ *
+ * Hardened per audit findings M9, L1, L4:
+ * - Streaming HTTP response byte-size cap & WebSocket inbound message size cap
+ * - Schema-accurate `/health` parsing (`tip_hash`, timeout, status handling)
+ * - Strict `features.network` validation (no undefined dereference or silent fallback)
+ * - Public `subscribeDoubleSpendProofs()` subscription API
+ * - Global history deduplication & pagination semantics + UTXO row validation
  */
 
 import type { ChainProvider } from './chain-provider.js';
+import {
+  parseNetworkIdStrict,
+  parseOutPointLike,
+  readResponseTextWithLimit,
+} from './http-limit.js';
 import {
   DUST_FLOOR_GRAINS,
   MIN_RELAY_FEE_PER_BYTE,
@@ -20,15 +32,27 @@ import type {
 } from '../types/onchain.js';
 import { ElectrumError, NetworkError } from '../types/errors.js';
 
+export const DEFAULT_MAX_ELECTRUM_RESPONSE_BYTES = 4_194_304; // 4 MiB
+export const DEFAULT_MAX_ELECTRUM_WS_MESSAGE_BYTES = 2_097_152; // 2 MiB
+export const DEFAULT_MAX_ELECTRUM_FEE_RATE = 10_000n;
+
 export interface ElectrumClientOptions {
   /** Base HTTP(S) URL (e.g. `https://electrum.scruple.money`) or WebSocket URL (`wss://.../ws`). */
   url: string;
   /** Transport preference: `'auto'` (WS if `ws://`/`wss://`, else HTTP), `'http'`, or `'ws'`. */
   transport?: 'auto' | 'http' | 'ws';
+  /** Optional expected network; mismatches fail `getChainInfo()` immediately. */
+  expectedNetwork?: NetworkId;
   /** Request timeout in milliseconds (default: 15,000). */
   timeoutMs?: number;
   /** Max JSON-RPC batch size per request (default: 100, matching `scruple-electrum`). */
   maxBatchSize?: number;
+  /** Max HTTP response size in bytes (default: 4 MiB). */
+  maxResponseBytes?: number;
+  /** Max inbound WebSocket frame size in bytes (default: 2 MiB). */
+  maxWsMessageBytes?: number;
+  /** Upper safety cap on estimated fee rate in grains/byte (default: 10,000). */
+  maxFeeRatePerByte?: bigint;
   /** Keepalive ping interval for WebSocket connections in ms (default: 30,000). */
   pingIntervalMs?: number;
   /** Custom `fetch` implementation (defaults to `globalThis.fetch`). */
@@ -101,14 +125,32 @@ interface JsonRpcResponse {
   params?: unknown[];
 }
 
+function parseDsProofItem(item: {
+  outpoint: { height: number; tx_index: number; out_index: number } | string;
+  original_txid: string;
+  conflicting_txid?: string;
+  raw_hex?: string;
+}): DoubleSpendProofSummary {
+  return {
+    outpoint: parseOutPointLike(item.outpoint, 'electrum dsproof'),
+    originalTxid: String(item.original_txid).toLowerCase(),
+    conflictingTxid: item.conflicting_txid ? String(item.conflicting_txid).toLowerCase() : undefined,
+    rawHex: item.raw_hex,
+  };
+}
+
 export class ScrupleElectrumClient implements ChainProvider {
   readonly kind = 'electrum' as const;
 
   private readonly httpUrl: string;
   private readonly wsUrl: string;
   private readonly transportMode: 'http' | 'ws';
+  private readonly expectedNetwork?: NetworkId;
   private readonly timeoutMs: number;
   private readonly maxBatchSize: number;
+  private readonly maxResponseBytes: number;
+  private readonly maxWsMessageBytes: number;
+  private readonly maxFeeRatePerByte: bigint;
   private readonly pingIntervalMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly wsCtorOverride?: WebSocketCtorLike;
@@ -120,7 +162,12 @@ export class ScrupleElectrumClient implements ChainProvider {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pending = new Map<
     number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void; method: string; timer: ReturnType<typeof setTimeout> }
+    {
+      resolve: (v: unknown) => void;
+      reject: (e: Error) => void;
+      method: string;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
   private addressListeners = new Map<string, Set<(statusHash: string | null) => void>>();
   private headerListeners = new Set<(header: ElectrumHeaderSummary) => void>();
@@ -146,8 +193,12 @@ export class ScrupleElectrumClient implements ChainProvider {
       this.wsUrl = `${trimmed.replace(/^http/, 'ws')}/ws`;
     }
 
+    this.expectedNetwork = options.expectedNetwork;
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.maxBatchSize = options.maxBatchSize ?? 100;
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_ELECTRUM_RESPONSE_BYTES;
+    this.maxWsMessageBytes = options.maxWsMessageBytes ?? DEFAULT_MAX_ELECTRUM_WS_MESSAGE_BYTES;
+    this.maxFeeRatePerByte = options.maxFeeRatePerByte ?? DEFAULT_MAX_ELECTRUM_FEE_RATE;
     this.pingIntervalMs = options.pingIntervalMs ?? 30_000;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.wsCtorOverride = options.WebSocket;
@@ -160,7 +211,10 @@ export class ScrupleElectrumClient implements ChainProvider {
       return globalThis.WebSocket as unknown as WebSocketCtorLike;
     }
     try {
-      const mod = (await import('ws')) as { default?: WebSocketCtorLike; WebSocket?: WebSocketCtorLike };
+      const mod = (await import('ws')) as {
+        default?: WebSocketCtorLike;
+        WebSocket?: WebSocketCtorLike;
+      };
       const ctor = mod.default ?? mod.WebSocket;
       if (ctor) return ctor;
     } catch {
@@ -202,6 +256,15 @@ export class ScrupleElectrumClient implements ChainProvider {
 
         socket.addEventListener('message', (ev) => {
           const text = typeof ev.data === 'string' ? ev.data : String(ev.data ?? '');
+          // L1 / L4: Enforce inbound WebSocket message byte limit before JSON parsing.
+          if (new TextEncoder().encode(text).byteLength > this.maxWsMessageBytes) {
+            try {
+              socket.close(1009, 'message too large');
+            } catch {
+              // ignore
+            }
+            return;
+          }
           this.handleWsMessage(text);
         });
 
@@ -291,14 +354,26 @@ export class ScrupleElectrumClient implements ChainProvider {
         }
       }
     } else if (method === 'blockchain.dsproof.subscribe') {
-      const proof = params[0] as DoubleSpendProofSummary | undefined;
-      if (proof) {
-        for (const fn of [...this.dsproofListeners]) {
-          try {
-            fn(proof);
-          } catch {
-            // isolate listener errors
+      const rawProof = params[0] as
+        | {
+            outpoint: { height: number; tx_index: number; out_index: number } | string;
+            original_txid: string;
+            conflicting_txid?: string;
+            raw_hex?: string;
           }
+        | undefined;
+      if (rawProof) {
+        try {
+          const parsed = parseDsProofItem(rawProof);
+          for (const fn of [...this.dsproofListeners]) {
+            try {
+              fn(parsed);
+            } catch {
+              // isolate listener errors
+            }
+          }
+        } catch {
+          // ignore malformed dsproof notification
         }
       }
     }
@@ -358,8 +433,8 @@ export class ScrupleElectrumClient implements ChainProvider {
   private async callHttp<T>(method: string, params: unknown[]): Promise<T> {
     const id = this.nextId++;
     const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
-    const resp = await this.postHttp(body);
-    const parsed = (await resp.json()) as JsonRpcResponse;
+    const text = await this.postHttpText(body, method);
+    const parsed = JSON.parse(text) as JsonRpcResponse;
     if (parsed.error) {
       throw new ElectrumError(method, parsed.error.message, parsed.error.code);
     }
@@ -375,8 +450,8 @@ export class ScrupleElectrumClient implements ChainProvider {
       method: c.method,
       params: c.params ?? [],
     }));
-    const resp = await this.postHttp(JSON.stringify(payload));
-    const parsed = (await resp.json()) as JsonRpcResponse[];
+    const text = await this.postHttpText(JSON.stringify(payload), 'batch');
+    const parsed = JSON.parse(text) as JsonRpcResponse[];
     if (!Array.isArray(parsed)) {
       throw new ElectrumError('batch', 'Expected JSON array response for JSON-RPC 2.0 batch');
     }
@@ -398,7 +473,7 @@ export class ScrupleElectrumClient implements ChainProvider {
     });
   }
 
-  private async postHttp(body: string): Promise<Response> {
+  private async postHttpText(body: string, label: string): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -411,12 +486,17 @@ export class ScrupleElectrumClient implements ChainProvider {
         body,
         signal: controller.signal,
       });
+      const text = await readResponseTextWithLimit(
+        resp,
+        this.maxResponseBytes,
+        `Electrum HTTP "${label}"`,
+      );
       if (!resp.ok) {
-        throw new NetworkError(`Electrum HTTP ${resp.status}: ${await resp.text()}`, {
+        throw new NetworkError(`Electrum HTTP ${resp.status}: ${text}`, {
           status: resp.status,
         });
       }
-      return resp;
+      return text;
     } catch (err) {
       if (err instanceof NetworkError || err instanceof ElectrumError) throw err;
       throw new NetworkError(
@@ -483,25 +563,51 @@ export class ScrupleElectrumClient implements ChainProvider {
 
   async getChainInfo(): Promise<ChainTipInfo> {
     const features = await this.serverFeatures();
-    const netCfg = getNetworkConfig(features.network);
-    // Try fetching tip via headers if possible; fall back cleanly to health/features.
+    // M9: Strictly validate features.network (no silent undefined dereference).
+    const network = parseNetworkIdStrict(features.network, 'scruple-electrum server.features');
+    if (this.expectedNetwork && network !== this.expectedNetwork) {
+      throw new NetworkError(
+        `Electrum server network "${network}" does not match expected "${this.expectedNetwork}"`,
+      );
+    }
+    const netCfg = getNetworkConfig(network);
+
     let height = 0;
     let bestBlockHash: string | undefined;
+    let mempoolCount: number | undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 5_000));
     try {
-      const resp = await this.fetchImpl(`${this.httpUrl}/health`);
+      const resp = await this.fetchImpl(`${this.httpUrl}/health`, {
+        signal: controller.signal,
+      });
       if (resp.ok) {
-        const health = (await resp.json()) as { height?: number; best_block_hash?: string };
-        if (typeof health.height === 'number') height = health.height;
-        if (typeof health.best_block_hash === 'string') bestBlockHash = health.best_block_hash;
+        const text = await readResponseTextWithLimit(resp, 65_536, 'Electrum /health');
+        const health = JSON.parse(text) as {
+          height?: number;
+          tip_hash?: string | null;
+          best_block_hash?: string | null;
+          mempool_txs?: number;
+        };
+        if (typeof health.height === 'number' && Number.isFinite(health.height)) {
+          height = health.height;
+        }
+        // M9: `scruple-electrum/src/server.rs` returns `tip_hash` (accept `best_block_hash` too).
+        if (typeof health.tip_hash === 'string') bestBlockHash = health.tip_hash;
+        else if (typeof health.best_block_hash === 'string') bestBlockHash = health.best_block_hash;
+        if (typeof health.mempool_txs === 'number') mempoolCount = health.mempool_txs;
       }
     } catch {
-      // Ignore if /health is not exposed on custom proxy
+      // Optional /health endpoint may be disabled on custom reverse proxies.
+    } finally {
+      clearTimeout(timer);
     }
 
     return {
-      network: features.network,
+      network,
       height,
       bestBlockHash,
+      mempoolCount,
       coinbaseMaturity: features.coinbase_maturity ?? netCfg.coinbaseMaturity,
       dustFloor: BigInt(features.dust_floor ?? Number(DUST_FLOOR_GRAINS)),
       minRelayFeePerByte: BigInt(
@@ -530,6 +636,21 @@ export class ScrupleElectrumClient implements ChainProvider {
     for (let i = 0; i < results.length; i++) {
       const addrHashHex = addrHashes[i]!.toLowerCase();
       for (const item of results[i] ?? []) {
+        // L4: Validate row fields instead of trusting raw server output blindly.
+        if (
+          typeof item.tx_hash !== 'string' ||
+          !/^[0-9a-fA-F]{64}$/.test(item.tx_hash) ||
+          typeof item.height !== 'number' ||
+          item.height < 0 ||
+          typeof item.value !== 'number' ||
+          item.value <= 0 ||
+          (item.addr_version !== 1 && item.addr_version !== 2)
+        ) {
+          throw new ElectrumError(
+            'blockchain.address.listunspent',
+            `Malformed UTXO row returned for ${addrHashHex}`,
+          );
+        }
         utxos.push({
           outpoint: {
             height: BigInt(item.height),
@@ -540,8 +661,8 @@ export class ScrupleElectrumClient implements ChainProvider {
           addrVersion: item.addr_version,
           addrHashHex,
           amount: BigInt(item.value),
-          isCoinbase: item.is_coinbase,
-          mature: item.mature,
+          isCoinbase: Boolean(item.is_coinbase),
+          mature: Boolean(item.mature),
           spentInMempool: Boolean(item.spent_in_mempool),
         });
       }
@@ -564,13 +685,18 @@ export class ScrupleElectrumClient implements ChainProvider {
     return seen;
   }
 
+  /**
+   * Fetch paginated transaction history across multiple addresses with consistent global
+   * deduplication, newest-first sorting, and global `offset`/`limit` slicing (L4).
+   */
   async getAddressHistory(
     addrHashes: string[],
     options?: { limit?: number; offset?: number },
   ): Promise<AddressHistoryEntry[]> {
     if (addrHashes.length === 0) return [];
-    const limit = options?.limit ?? 100;
-    const offset = options?.offset ?? 0;
+    const limit = Math.max(0, options?.limit ?? 100);
+    const offset = Math.max(0, options?.offset ?? 0);
+    const perAddressLimit = Math.min(1000, offset + limit);
 
     const batches = await this.batch<{
       items: Array<{
@@ -580,9 +706,13 @@ export class ScrupleElectrumClient implements ChainProvider {
         fee?: number | null;
         net_delta: number;
       }>;
-    }>(addrHashes.map((h) => ({ method: 'blockchain.address.get_history', params: [h, offset, limit] })));
+    }>(
+      addrHashes.map((h) => ({
+        method: 'blockchain.address.get_history',
+        params: [h, 0, perAddressLimit],
+      })),
+    );
 
-    // Merge multi-address touches of the same txid by summing net deltas.
     const merged = new Map<string, AddressHistoryEntry>();
     for (const res of batches) {
       for (const item of res?.items ?? []) {
@@ -604,11 +734,12 @@ export class ScrupleElectrumClient implements ChainProvider {
       }
     }
 
-    return [...merged.values()].sort((a, b) => {
+    const sorted = [...merged.values()].sort((a, b) => {
       if (!a.confirmed && b.confirmed) return -1;
       if (a.confirmed && !b.confirmed) return 1;
       return (b.height ?? 0) - (a.height ?? 0);
     });
+    return sorted.slice(offset, offset + limit);
   }
 
   async getRawTransaction(txid: string): Promise<string | null> {
@@ -637,8 +768,18 @@ export class ScrupleElectrumClient implements ChainProvider {
 
   async estimateFeeRate(targetBlocks = 1): Promise<bigint> {
     const rate = await this.call<number>('blockchain.estimatefee', [targetBlocks]);
-    const rounded = BigInt(Math.ceil(Number.isFinite(rate) ? rate : 1));
-    return rounded < MIN_RELAY_FEE_PER_BYTE ? MIN_RELAY_FEE_PER_BYTE : rounded;
+    if (!Number.isFinite(rate) || rate < 0) {
+      throw new ElectrumError('blockchain.estimatefee', `Invalid fee rate: ${String(rate)}`);
+    }
+    const rounded = BigInt(Math.ceil(rate));
+    const clamped = rounded < MIN_RELAY_FEE_PER_BYTE ? MIN_RELAY_FEE_PER_BYTE : rounded;
+    if (clamped > this.maxFeeRatePerByte) {
+      throw new ElectrumError(
+        'blockchain.estimatefee',
+        `Estimated fee rate (${clamped} grains/B) exceeds safety cap (${this.maxFeeRatePerByte} grains/B)`,
+      );
+    }
+    return clamped;
   }
 
   async getDoubleSpendProofs(): Promise<DoubleSpendProofSummary[]> {
@@ -650,25 +791,33 @@ export class ScrupleElectrumClient implements ChainProvider {
         raw_hex?: string;
       }>
     >('blockchain.dsproof.list', []);
-    return raw.map((item) => {
-      let outpoint: { height: bigint; txIndex: number; outIndex: number };
-      if (typeof item.outpoint === 'string') {
-        const [h = '0', ti = '0', oi = '0'] = item.outpoint.split(':');
-        outpoint = { height: BigInt(h), txIndex: Number(ti), outIndex: Number(oi) };
-      } else {
-        outpoint = {
-          height: BigInt(item.outpoint.height),
-          txIndex: item.outpoint.tx_index,
-          outIndex: item.outpoint.out_index,
-        };
+    return (raw ?? []).map(parseDsProofItem);
+  }
+
+  /** Subscribe to live 0-conf double-spend fraud proofs over WebSocket (L4). */
+  async subscribeDoubleSpendProofs(
+    onProof: (proof: DoubleSpendProofSummary) => void,
+  ): Promise<() => Promise<void>> {
+    const isFirst = this.dsproofListeners.size === 0;
+    this.dsproofListeners.add(onProof);
+    if (isFirst) {
+      const existing = await this.callWs<
+        Array<{
+          outpoint: { height: number; tx_index: number; out_index: number } | string;
+          original_txid: string;
+          conflicting_txid?: string;
+          raw_hex?: string;
+        }>
+      >('blockchain.dsproof.subscribe', []);
+      if (Array.isArray(existing)) {
+        for (const item of existing) {
+          onProof(parseDsProofItem(item));
+        }
       }
-      return {
-        outpoint,
-        originalTxid: item.original_txid,
-        conflictingTxid: item.conflicting_txid,
-        rawHex: item.raw_hex,
-      };
-    });
+    }
+    return async () => {
+      this.dsproofListeners.delete(onProof);
+    };
   }
 
   async subscribeAddress(

@@ -1,18 +1,21 @@
 /**
  * High-level Scruple L1 Post-Quantum HD Wallet (`OnChainWallet`).
  *
- * Features:
- * - Single 24-word BIP-39 mnemonic -> deterministic `scruple-hd-v1` SQIsign Round-3 Level 1 keys
- *   (even indices = receive, odd indices = change, gap-limit discovery)
- * - 100% compatible with `scruple` desktop & Android `WalletFileEnvelope` v1 (Argon2id + ChaCha20-Poly1305)
- * - Works with both `ScrupleElectrumClient` and `ScrupleRpcClient` via `ChainProvider`
- * - Smart UTXO coin selection, `send`, `sendMax`, UTXO freezing, address labels
- * - Full Ownership-Proven FSS-RBF (`bumpFee`) with automatic change-shrink proof signing
+ * Security-hardened per audit findings H2, M2, M6:
+ * - Strict schema, version, network, and key-consistency validation on load/import
+ * - Anti-downgrade encrypted `WalletFileEnvelope` v1 import (`fromEnvelope` requires passphrase;
+ *   plaintext import requires explicit `fromPlaintextEnvelope`)
+ * - Provider network verification & configurable `maxFeeRatePerByte` cap before signing
+ * - Write-ahead durability: HD index allocation & pending tx state persisted BEFORE broadcast
+ * - Height-aware pending tx reconciliation (never prematurely drops pending txs on stale providers)
+ * - Ownership-Proven FSS-RBF (`bumpFee`) verifies decoded original tx outputs & signer ownership
  */
 
 import {
+  addressHashFromPubkey,
   buildAndSignRbfBump,
   buildAndSignTx,
+  decodeTransaction,
   decryptWalletEnvelope,
   deriveHdKey,
   encryptWalletEnvelope,
@@ -21,6 +24,8 @@ import {
   generateMnemonic,
   mnemonicToSeed,
   parseAddress,
+  parseLegacyAddress,
+  parsePlaintextWalletEnvelope,
   type BuildSingleSigTxInput,
   type ShrinkProofSigner,
 } from '../crypto/index.js';
@@ -50,11 +55,9 @@ import type {
   TxOutput,
 } from '../types/onchain.js';
 import { InsufficientFundsError, ScrupleError } from '../types/errors.js';
-import {
-  estimateSingleSigTxBytes,
-  outpointKey,
-  selectCoins,
-} from './coin-selection.js';
+import { estimateSingleSigTxBytes, outpointKey, selectCoins } from './coin-selection.js';
+
+export const DEFAULT_MAX_ONCHAIN_FEE_RATE = 10_000n;
 
 export interface OnChainWalletOptions {
   network: NetworkId;
@@ -62,12 +65,18 @@ export interface OnChainWalletOptions {
   storage?: StorageAdapter;
   storageKey?: string;
   gapLimit?: number;
+  /** Upper safety ceiling on fee rate in grains/byte (default: 10,000). */
+  maxFeeRatePerByte?: bigint;
 }
 
 export interface OnChainWalletEvents extends Record<string, unknown> {
   sync: { height: number; balance: OnChainBalance; utxoCount: number };
   'tx:sent': SignedTransactionResult;
   'tx:bumped': { oldTxid: string; bump: SignedRbfBumpResult };
+}
+
+interface InternalPendingTx extends PendingOutgoingTx {
+  broadcastHeight: number;
 }
 
 interface PersistedOnChainState {
@@ -84,6 +93,7 @@ interface PersistedOnChainState {
     txid: string;
     txHex: string;
     createdAtUnix: number;
+    broadcastHeight?: number;
     feeGrains: string;
     sizeBytes: number;
     spentOutpoints: Array<{ height: string; txIndex: number; outIndex: number }>;
@@ -102,6 +112,48 @@ interface PersistedOnChainState {
   }>;
 }
 
+function validatePersistedState(raw: unknown, expectedNetwork: NetworkId): PersistedOnChainState {
+  if (!raw || typeof raw !== 'object') {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Stored on-chain wallet state is not an object');
+  }
+  const s = raw as Record<string, unknown>;
+  if (s.version !== 1) {
+    throw new ScrupleError(
+      'INVALID_WALLET_STATE',
+      `Unsupported on-chain wallet state version: ${String(s.version)}`,
+    );
+  }
+  if (s.network !== expectedNetwork) {
+    throw new ScrupleError(
+      'NETWORK_MISMATCH',
+      `Stored wallet network "${String(s.network)}" does not match expected "${expectedNetwork}"`,
+    );
+  }
+  if (typeof s.masterSeedHex !== 'string' || !/^[0-9a-fA-F]{128}$/.test(s.masterSeedHex)) {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Invalid or missing masterSeedHex');
+  }
+  if (
+    typeof s.nextReceiveIndex !== 'number' ||
+    !Number.isInteger(s.nextReceiveIndex) ||
+    s.nextReceiveIndex < 0 ||
+    s.nextReceiveIndex % 2 !== 0
+  ) {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Invalid nextReceiveIndex (must be even >= 0)');
+  }
+  if (
+    typeof s.nextChangeIndex !== 'number' ||
+    !Number.isInteger(s.nextChangeIndex) ||
+    s.nextChangeIndex < 1 ||
+    s.nextChangeIndex % 2 !== 1
+  ) {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Invalid nextChangeIndex (must be odd >= 1)');
+  }
+  if (!Array.isArray(s.keys)) {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Missing keys array in stored wallet state');
+  }
+  return s as unknown as PersistedOnChainState;
+}
+
 export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
   readonly network: NetworkId;
 
@@ -109,6 +161,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
   private readonly storage: StorageAdapter;
   private readonly storageKey: string;
   private readonly gapLimit: number;
+  private readonly maxFeeRatePerByte: bigint;
   private readonly mutex = new AsyncMutex();
 
   private masterSeedHex: string;
@@ -120,7 +173,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
   private keysByIndex = new Map<number, KeyRecord>();
   private frozenOutpoints = new Set<string>();
   private labels: Record<string, string>;
-  private pendingTxs = new Map<string, PendingOutgoingTx>();
+  private pendingTxs = new Map<string, InternalPendingTx>();
   private cachedUtxos: SpendableUtxo[] = [];
   private cachedHeight = 0;
 
@@ -131,9 +184,10 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     this.storage = options.storage ?? new MemoryStorageAdapter();
     this.storageKey = options.storageKey ?? `onchain:${options.network}`;
     this.gapLimit = options.gapLimit ?? DEFAULT_GAP_LIMIT;
+    this.maxFeeRatePerByte = options.maxFeeRatePerByte ?? DEFAULT_MAX_ONCHAIN_FEE_RATE;
 
-    this.masterSeedHex = state.masterSeedHex;
-    this.mnemonicEntropyHex = state.mnemonicEntropyHex;
+    this.masterSeedHex = state.masterSeedHex.toLowerCase();
+    this.mnemonicEntropyHex = state.mnemonicEntropyHex?.toLowerCase();
     this.nextReceiveIndex = state.nextReceiveIndex;
     this.nextChangeIndex = state.nextChangeIndex;
     this.keys = state.keys;
@@ -141,14 +195,15 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       this.keysByHash.set(k.addrHashHex.toLowerCase(), k);
       if (k.hdIndex !== undefined) this.keysByIndex.set(k.hdIndex, k);
     }
-    this.frozenOutpoints = new Set(state.frozenOutpoints);
-    this.labels = { ...state.labels };
+    this.frozenOutpoints = new Set(state.frozenOutpoints ?? []);
+    this.labels = { ...(state.labels ?? {}) };
 
-    for (const p of state.pendingTxs) {
-      this.pendingTxs.set(p.txid, {
-        txid: p.txid,
+    for (const p of state.pendingTxs ?? []) {
+      this.pendingTxs.set(p.txid.toLowerCase(), {
+        txid: p.txid.toLowerCase(),
         txHex: p.txHex,
         createdAtUnix: p.createdAtUnix,
+        broadcastHeight: p.broadcastHeight ?? 0,
         feeGrains: BigInt(p.feeGrains),
         sizeBytes: p.sizeBytes,
         spentOutpoints: p.spentOutpoints.map((op) => ({
@@ -222,36 +277,71 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     return wallet;
   }
 
-  /** Load an existing `OnChainWallet` from its `StorageAdapter` (returns `null` if not found). */
+  /** Load an existing `OnChainWallet` from its `StorageAdapter` (strictly validates schema & network). */
   static async load(options: OnChainWalletOptions): Promise<OnChainWallet | null> {
     const storage = options.storage ?? new MemoryStorageAdapter();
     const storageKey = options.storageKey ?? `onchain:${options.network}`;
     const raw = await storage.get(storageKey);
     if (!raw) return null;
-    const state = JSON.parse(raw) as PersistedOnChainState;
+    const parsed = JSON.parse(raw) as unknown;
+    const state = validatePersistedState(parsed, options.network);
     return new OnChainWallet(state, options);
   }
 
   /**
-   * Import a `scruple` desktop or Android `WalletFileEnvelope` v1 JSON (encrypted or plaintext).
+   * Import an ENCRYPTED `scruple` desktop or Android `WalletFileEnvelope` v1 JSON.
+   * Strictly rejects plaintext (`encrypted: false`) envelopes (H2); use `fromPlaintextEnvelope()`
+   * explicitly when migrating an unencrypted desktop `wallet.json`.
    */
   static async fromEnvelope(
     envelopeJson: string,
-    passphrase: string | undefined,
+    passphrase: string,
     options: OnChainWalletOptions,
   ): Promise<OnChainWallet> {
-    const plainJson = await decryptWalletEnvelope(envelopeJson, passphrase ?? '');
+    const plainJson = await decryptWalletEnvelope(envelopeJson, passphrase);
+    return OnChainWallet.buildFromDesktopJson(plainJson, options);
+  }
+
+  /** Explicitly import an unencrypted (`encrypted: false`) desktop `WalletFileEnvelope` v1 JSON. */
+  static async fromPlaintextEnvelope(
+    envelopeJson: string,
+    options: OnChainWalletOptions,
+  ): Promise<OnChainWallet> {
+    const plainJson = await parsePlaintextWalletEnvelope(envelopeJson);
+    return OnChainWallet.buildFromDesktopJson(plainJson, options);
+  }
+
+  private static async buildFromDesktopJson(
+    plainJson: string,
+    options: OnChainWalletOptions,
+  ): Promise<OnChainWallet> {
     const desktop = JSON.parse(plainJson) as ScrupleDesktopWalletJson;
-    if (!desktop.master_seed_hex) {
+    if (!desktop.master_seed_hex || !/^[0-9a-fA-F]{128}$/.test(desktop.master_seed_hex)) {
       throw new ScrupleError(
         'UNSUPPORTED_WALLET',
-        'Imported wallet.json does not contain a master_seed_hex (legacy non-HD wallet)',
+        'Imported wallet.json does not contain a valid 64-byte master_seed_hex',
       );
     }
 
     const keys: KeyRecord[] = [];
+    let maxReceive = 0;
+    let maxChange = -1;
     for (const k of desktop.keys ?? []) {
-      const parsed = await parseAddress(k.address);
+      const parsed = k.address.includes(':')
+        ? await parseLegacyAddress(k.address)
+        : await parseAddress(k.address, options.network);
+      // M6: Cross-check that pubkey hashes to declared address hash!
+      const computedHash = await addressHashFromPubkey(k.pubkey_hex);
+      if (computedHash.toLowerCase() !== parsed.addrHashHex.toLowerCase()) {
+        throw new ScrupleError(
+          'INVALID_WALLET_STATE',
+          `Imported key pubkey hash (${computedHash}) does not match declared address (${k.address})`,
+        );
+      }
+      if (k.hd_index !== undefined) {
+        if (k.hd_index % 2 === 0 && k.hd_index >= maxReceive) maxReceive = k.hd_index;
+        if (k.hd_index % 2 === 1 && k.hd_index > maxChange) maxChange = k.hd_index;
+      }
       keys.push({
         address: parsed.legacyAddress,
         addrHashHex: parsed.addrHashHex,
@@ -263,13 +353,26 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       });
     }
 
+    const nextReceive = Math.max(
+      desktop.next_receive_index && desktop.next_receive_index % 2 === 0
+        ? desktop.next_receive_index
+        : 2,
+      maxReceive + 2,
+    );
+    const nextChange = Math.max(
+      desktop.next_change_index && desktop.next_change_index % 2 === 1
+        ? desktop.next_change_index
+        : 1,
+      maxChange >= 1 ? maxChange + 2 : 1,
+    );
+
     const state: PersistedOnChainState = {
       version: 1,
       network: options.network,
       masterSeedHex: desktop.master_seed_hex,
       mnemonicEntropyHex: desktop.mnemonic_entropy_hex,
-      nextReceiveIndex: desktop.next_receive_index || 2,
-      nextChangeIndex: desktop.next_change_index || 1,
+      nextReceiveIndex: nextReceive,
+      nextChangeIndex: nextChange,
       keys,
       frozenOutpoints: desktop.frozen_outpoints ?? [],
       labels: desktop.labels ?? {},
@@ -295,21 +398,42 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     return this.provider;
   }
 
-  /** Return the 64-byte master seed hex (shared with SIP-0002 eCash wallets). */
+  /** M6: Verify that the attached provider serves this wallet's exact network. */
+  private async verifyProviderNetwork(provider: ChainProvider) {
+    const info = await provider.getChainInfo();
+    if (info.network !== this.network) {
+      throw new ScrupleError(
+        'NETWORK_MISMATCH',
+        `Provider network "${info.network}" does not match wallet network "${this.network}"`,
+      );
+    }
+    return info;
+  }
+
+  private assertSafeFeeRate(feeRate: bigint): void {
+    if (feeRate < MIN_RELAY_FEE_PER_BYTE) {
+      throw new ScrupleError(
+        'INVALID_FEE_RATE',
+        `Fee rate (${feeRate} grains/B) is below MIN_RELAY_FEE_PER_BYTE (${MIN_RELAY_FEE_PER_BYTE})`,
+      );
+    }
+    if (feeRate > this.maxFeeRatePerByte) {
+      throw new ScrupleError(
+        'FEE_RATE_EXCEEDS_CAP',
+        `Fee rate (${feeRate} grains/B) exceeds wallet maxFeeRatePerByte safety cap (${this.maxFeeRatePerByte} grains/B)`,
+      );
+    }
+  }
+
   getMasterSeedHex(): string {
     return this.masterSeedHex;
   }
 
-  /** Recover the 24-word BIP-39 mnemonic phrase (if entropy was stored). */
   async getMnemonic(): Promise<string | null> {
     if (!this.mnemonicEntropyHex) return null;
     return entropyToMnemonic(this.mnemonicEntropyHex);
   }
 
-  /**
-   * Export the wallet as a desktop & Android compatible `WalletFileEnvelope` v1 JSON string.
-   * When `passphrase` is provided, encrypts using Argon2id + ChaCha20-Poly1305.
-   */
   async exportEnvelope(passphrase?: string): Promise<string> {
     const desktopPayload: ScrupleDesktopWalletJson = {
       master_seed_hex: this.masterSeedHex,
@@ -331,30 +455,21 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     if (passphrase) {
       return encryptWalletEnvelope(desktopPayload, passphrase);
     }
-    return JSON.stringify(
-      {
-        version: 1,
-        encrypted: false,
-        wallet: desktopPayload,
-      },
-      null,
-      2,
-    );
+    return JSON.stringify({ version: 1, encrypted: false, wallet: desktopPayload }, null, 2);
   }
 
-  /** Return all derived key records currently tracked by this wallet. */
   listKeys(): KeyRecord[] {
     return [...this.keys];
   }
 
-  /** Get the primary (index 0) Bech32m receiving address for the current network. */
   async getPrimaryAddress(): Promise<string> {
     const key = await this.ensureKeyAtIndex(0);
     return formatAddressBech32m(this.network, ADDR_VERSION_SQISIGN_L1, key.addrHashHex);
   }
 
-  /** Derive and allocate a fresh receiving (even HD index) Bech32m address. */
-  async getNewReceiveAddress(label?: string): Promise<{ address: string; hdIndex: number; addrHashHex: string }> {
+  async getNewReceiveAddress(
+    label?: string,
+  ): Promise<{ address: string; hdIndex: number; addrHashHex: string }> {
     return this.mutex.run(async () => {
       const idx = this.nextReceiveIndex;
       this.nextReceiveIndex += 2;
@@ -373,11 +488,12 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     });
   }
 
-  /** Derive and allocate a fresh internal change (odd HD index) key record. */
   private async allocateChangeKey(): Promise<KeyRecord> {
     const idx = this.nextChangeIndex;
     this.nextChangeIndex += 2;
-    return this.ensureKeyAtIndex(idx);
+    const key = await this.ensureKeyAtIndex(idx);
+    await this.save(); // M2: Persist monotonic change index immediately on allocation
+    return key;
   }
 
   private async ensureKeyAtIndex(index: number): Promise<KeyRecord> {
@@ -398,13 +514,10 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     return rec;
   }
 
-  /**
-   * Scan both external (even: 0, 2, 4, ...) and internal change (odd: 1, 3, 5, ...) HD chains
-   * up to `gapLimit` consecutive unseen addresses so a restored 24-word seed recovers all funds.
-   */
   async discoverAddresses(gapLimit = this.gapLimit): Promise<number> {
     return this.mutex.run(async () => {
       const provider = this.requireProvider();
+      await this.verifyProviderNetwork(provider);
       let discovered = 0;
 
       for (const parity of [0, 1] as const) {
@@ -445,9 +558,6 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     });
   }
 
-  /**
-   * Synchronize UTXOs, tip height, and pending outgoing transaction statuses from the `ChainProvider`.
-   */
   async sync(options?: { discover?: boolean }): Promise<{
     height: number;
     balance: OnChainBalance;
@@ -458,19 +568,18 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     }
     return this.mutex.run(async () => {
       const provider = this.requireProvider();
-      const [info, utxos] = await Promise.all([
-        provider.getChainInfo(),
-        provider.getUtxos(this.keys.map((k) => k.addrHashHex)),
-      ]);
+      const info = await this.verifyProviderNetwork(provider);
+      const utxos = await provider.getUtxos(this.keys.map((k) => k.addrHashHex));
       this.cachedHeight = info.height;
       this.cachedUtxos = utxos;
 
-      // Reconcile pending outgoing transactions: if none of their spent outpoints exist anymore
-      // in the confirmed UTXO set, they confirmed (or were replaced).
+      // M6: Only retire a pending outgoing tx when chain height has advanced beyond its
+      // broadcastHeight AND none of its spent outpoints remain in the UTXO set (preventing
+      // premature deletion when querying a lagging/behind node or Electrum server).
       const liveOutpoints = new Set(utxos.map((u) => outpointKey(u.outpoint)));
       for (const [txid, pending] of [...this.pendingTxs.entries()]) {
         const stillLive = pending.spentOutpoints.some((op) => liveOutpoints.has(outpointKey(op)));
-        if (!stillLive) {
+        if (!stillLive && info.height > pending.broadcastHeight) {
           this.pendingTxs.delete(txid);
         }
       }
@@ -482,13 +591,14 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     });
   }
 
-  /** Return cached UTXOs (call `sync()` first to refresh from network). */
   listUtxos(): SpendableUtxo[] {
     return [...this.cachedUtxos];
   }
 
-  /** Freeze or unfreeze a specific UTXO so coin selection skips it. */
-  async setUtxoFrozen(op: { height: bigint; txIndex: number; outIndex: number }, frozen: boolean): Promise<void> {
+  async setUtxoFrozen(
+    op: { height: bigint; txIndex: number; outIndex: number },
+    frozen: boolean,
+  ): Promise<void> {
     await this.mutex.run(async () => {
       const key = outpointKey(op);
       if (frozen) this.frozenOutpoints.add(key);
@@ -497,7 +607,6 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     });
   }
 
-  /** Compute current on-chain balance from cached UTXOs and pending outgoing txs. */
   getBalance(): OnChainBalance {
     return this.computeBalance();
   }
@@ -526,7 +635,6 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       }
     }
 
-    // Credit pending change outputs belonging to this wallet back into unconfirmed delta.
     for (const p of this.pendingTxs.values()) {
       if (p.replacedByTxid) continue;
       for (const out of p.outputs) {
@@ -556,24 +664,19 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     return set;
   }
 
-  /** Fetch paginated transaction history across all wallet addresses from the provider. */
   async getHistory(options?: { limit?: number; offset?: number }): Promise<AddressHistoryEntry[]> {
     const provider = this.requireProvider();
+    await this.verifyProviderNetwork(provider);
     return provider.getAddressHistory(
       this.keys.map((k) => k.addrHashHex),
       options,
     );
   }
 
-  /** List unconfirmed locally broadcast outgoing transactions eligible for FSS-RBF fee bumping. */
   listPendingTransactions(): PendingOutgoingTx[] {
     return [...this.pendingTxs.values()].filter((p) => !p.replacedByTxid);
   }
 
-  /**
-   * Build, sign, and broadcast a Scruple L1 transaction to one or more recipients.
-   * Accepts a single `{ address, amount }` or an array of recipients.
-   */
   async send(
     recipientOrList: SendOnChainRecipient | SendOnChainRecipient[],
     options?: SendOnChainOptions,
@@ -581,8 +684,12 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     const recipients = Array.isArray(recipientOrList) ? recipientOrList : [recipientOrList];
     return this.mutex.run(async () => {
       const provider = options?.dryRun ? this.provider : this.requireProvider();
+      let tipHeight = this.cachedHeight;
+      if (provider && !options?.dryRun) {
+        const info = await this.verifyProviderNetwork(provider);
+        tipHeight = info.height;
+      }
 
-      // Validate and parse all recipient addresses against wallet network.
       const parsedRecipients: TxOutput[] = [];
       for (const r of recipients) {
         const parsed = await parseAddress(r.address, this.network);
@@ -596,6 +703,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       const feeRate =
         options?.feeRatePerByte ??
         (provider ? await provider.estimateFeeRate(1) : MIN_RELAY_FEE_PER_BYTE);
+      this.assertSafeFeeRate(feeRate);
 
       const pendingSpent = this.getPendingSpentOutpoints();
       const availableUtxos = this.cachedUtxos.filter(
@@ -639,19 +747,30 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       const signed = await buildAndSignTx(inputsToSign, outputs);
 
       if (!options?.dryRun && provider) {
-        await provider.broadcastTransaction(signed.txHex, { fastFluff: options?.fastFluff });
-        this.pendingTxs.set(signed.txid, {
+        // M2: WAL persist-before-broadcast!
+        const pendingEntry: InternalPendingTx = {
           txid: signed.txid,
           txHex: signed.txHex,
           createdAtUnix: Math.floor(Date.now() / 1000),
+          broadcastHeight: tipHeight,
           feeGrains: signed.feeGrains,
           sizeBytes: signed.sizeBytes,
           spentOutpoints: signed.inputs,
           spentUtxos: selection.selected,
           outputs: signed.outputs,
           changeAddrHashHex,
-        });
+        };
+        this.pendingTxs.set(signed.txid, pendingEntry);
         await this.save();
+
+        try {
+          await provider.broadcastTransaction(signed.txHex, { fastFluff: options?.fastFluff });
+        } catch (err) {
+          // Roll back unpublished pending entry (keep allocated change index monotonic).
+          this.pendingTxs.delete(signed.txid);
+          await this.save();
+          throw err;
+        }
         this.emit('tx:sent', signed);
       }
 
@@ -659,19 +778,23 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     });
   }
 
-  /**
-   * Sweep all spendable (mature, unfrozen, unspent) UTXOs to `toAddress`, deducting exact fee.
-   */
   async sendMax(
     toAddress: string,
     options?: Omit<SendOnChainOptions, 'changeAddress'>,
   ): Promise<SignedTransactionResult> {
     return this.mutex.run(async () => {
       const provider = options?.dryRun ? this.provider : this.requireProvider();
+      let tipHeight = this.cachedHeight;
+      if (provider && !options?.dryRun) {
+        const info = await this.verifyProviderNetwork(provider);
+        tipHeight = info.height;
+      }
+
       const parsedDest = await parseAddress(toAddress, this.network);
       const feeRate =
         options?.feeRatePerByte ??
         (provider ? await provider.estimateFeeRate(1) : MIN_RELAY_FEE_PER_BYTE);
+      this.assertSafeFeeRate(feeRate);
 
       const pendingSpent = this.getPendingSpentOutpoints();
       const available = this.cachedUtxos.filter(
@@ -694,7 +817,6 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
         throw new InsufficientFundsError(totalIn, DUST_FLOOR_GRAINS + fee);
       }
 
-      // Recompute exact byte length with final sendAmount.
       const finalBytes = estimateSingleSigTxBytes(available, [{ amount: sendAmount }]);
       const finalFee = BigInt(finalBytes) * feeRate;
       const finalAmount = totalIn - finalFee;
@@ -712,11 +834,12 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       ]);
 
       if (!options?.dryRun && provider) {
-        await provider.broadcastTransaction(signed.txHex, { fastFluff: options?.fastFluff });
+        // M2: WAL persist-before-broadcast!
         this.pendingTxs.set(signed.txid, {
           txid: signed.txid,
           txHex: signed.txHex,
           createdAtUnix: Math.floor(Date.now() / 1000),
+          broadcastHeight: tipHeight,
           feeGrains: signed.feeGrains,
           sizeBytes: signed.sizeBytes,
           spentOutpoints: signed.inputs,
@@ -724,6 +847,14 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
           outputs: signed.outputs,
         });
         await this.save();
+
+        try {
+          await provider.broadcastTransaction(signed.txHex, { fastFluff: options?.fastFluff });
+        } catch (err) {
+          this.pendingTxs.delete(signed.txid);
+          await this.save();
+          throw err;
+        }
         this.emit('tx:sent', signed);
       }
 
@@ -731,17 +862,15 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     });
   }
 
-  /**
-   * Ownership-Proven FSS-RBF fee bump (`bump_tx`) for an unconfirmed outgoing transaction.
-   *
-   * Automatically preserves all recipient outputs `>=` original amounts and funds the fee increase by:
-   * 1. Shrinking (or removing if below dust) the wallet's own change output and signing a
-   *    cryptographic `RbfShrinkProof` with the change key; and/or
-   * 2. Adding extra confirmed UTXOs if the change output alone cannot cover the fee increase.
-   */
   async bumpFee(txid: string, options: BumpFeeOptions): Promise<SignedRbfBumpResult> {
     return this.mutex.run(async () => {
       const provider = options.dryRun ? this.provider : this.requireProvider();
+      let tipHeight = this.cachedHeight;
+      if (provider && !options.dryRun) {
+        const info = await this.verifyProviderNetwork(provider);
+        tipHeight = info.height;
+      }
+
       const orig = this.pendingTxs.get(txid.toLowerCase());
       if (!orig) {
         throw new ScrupleError(
@@ -756,6 +885,10 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
         );
       }
 
+      if (options.newFeeRatePerByte !== undefined) {
+        this.assertSafeFeeRate(options.newFeeRatePerByte);
+      }
+
       const targetFee =
         options.newFeeGrains ??
         (options.newFeeRatePerByte !== undefined
@@ -768,24 +901,48 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
           `New fee (${targetFee} grains) must strictly exceed original fee (${orig.feeGrains} grains)`,
         );
       }
+      const impliedRate = targetFee / BigInt(Math.max(1, orig.sizeBytes));
+      if (impliedRate > this.maxFeeRatePerByte) {
+        throw new ScrupleError(
+          'FEE_RATE_EXCEEDS_CAP',
+          `RBF implied fee rate (${impliedRate} grains/B) exceeds safety cap (${this.maxFeeRatePerByte})`,
+        );
+      }
+
+      // M6: Decode original tx to verify shrunk output actually belongs to old tx!
+      const decodedOrig = await decodeTransaction(orig.txHex);
+      if (decodedOrig.txid.toLowerCase() !== orig.txid.toLowerCase()) {
+        throw new ScrupleError('INVALID_WALLET_STATE', 'Stored pending tx hex does not match txid');
+      }
 
       const feeDelta = targetFee - orig.feeGrains;
       const newOutputs: TxOutput[] = orig.outputs.map((o) => ({ ...o }));
       const shrinkSigners: ShrinkProofSigner[] = [];
       let remainingDelta = feeDelta;
 
-      // Try to fund the fee bump by shrinking our own change output first (signing RbfShrinkProof).
       if (orig.changeAddrHashHex) {
+        const changeHashLower = orig.changeAddrHashHex.toLowerCase();
         const changeIdx = newOutputs.findIndex(
-          (o) => o.addrHashHex.toLowerCase() === orig.changeAddrHashHex!.toLowerCase(),
+          (o) => o.addrHashHex.toLowerCase() === changeHashLower,
         );
-        if (changeIdx !== -1) {
+        const origHasChangeOutput = decodedOrig.outputs.some(
+          (o) => o.addrHashHex.toLowerCase() === changeHashLower && o.addrVersion === 1,
+        );
+        if (changeIdx !== -1 && origHasChangeOutput) {
           const changeOut = newOutputs[changeIdx]!;
-          const changeKey = this.keysByHash.get(orig.changeAddrHashHex.toLowerCase());
+          const changeKey = this.keysByHash.get(changeHashLower);
           if (!changeKey) {
             throw new ScrupleError(
               'MISSING_KEY',
               `Cannot sign RBF shrink proof: missing key for change address ${orig.changeAddrHashHex}`,
+            );
+          }
+          // M6: Verify change key's pubkey genuinely hashes to the shrunk output!
+          const derivedHash = await addressHashFromPubkey(changeKey.pubkeyHex);
+          if (derivedHash.toLowerCase() !== changeHashLower) {
+            throw new ScrupleError(
+              'INVALID_WALLET_STATE',
+              'RBF shrink signer pubkey does not match original change output addrHashHex',
             );
           }
 
@@ -793,11 +950,9 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
             changeOut.amount -= remainingDelta;
             remainingDelta = 0n;
           } else if (changeOut.amount >= remainingDelta) {
-            // Remove change output completely (remainder below dust goes to fee).
             newOutputs.splice(changeIdx, 1);
             remainingDelta = 0n;
           } else {
-            // Remove change output and cover the rest with additional UTXOs.
             remainingDelta -= changeOut.amount;
             newOutputs.splice(changeIdx, 1);
           }
@@ -813,7 +968,6 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       const selectedUtxos: SpendableUtxo[] = [...orig.spentUtxos];
       let newChangeAddrHashHex = orig.changeAddrHashHex;
 
-      // If still short, add additional spendable UTXOs.
       if (remainingDelta > 0n) {
         const alreadyUsed = new Set(selectedUtxos.map((u) => outpointKey(u.outpoint)));
         const otherPending = this.getPendingSpentOutpoints();
@@ -858,7 +1012,11 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
         }
 
         if (remainingDelta > 0n) {
-          throw new InsufficientFundsError(added, remainingDelta, 'Insufficient funds to cover RBF fee bump');
+          throw new InsufficientFundsError(
+            added,
+            remainingDelta,
+            'Insufficient funds to cover RBF fee bump',
+          );
         }
       }
 
@@ -866,12 +1024,13 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       const bump = await buildAndSignRbfBump(inputsToSign, newOutputs, shrinkSigners);
 
       if (!options.dryRun && provider) {
-        await provider.bumpTransaction(bump.bumpHex);
+        // M2: WAL persist-before-broadcast!
         orig.replacedByTxid = bump.txid;
         this.pendingTxs.set(bump.txid, {
           txid: bump.txid,
           txHex: bump.txHex,
           createdAtUnix: Math.floor(Date.now() / 1000),
+          broadcastHeight: tipHeight,
           feeGrains: bump.feeGrains,
           sizeBytes: bump.sizeBytes,
           spentOutpoints: selectedUtxos.map((u) => u.outpoint),
@@ -880,6 +1039,15 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
           changeAddrHashHex: newChangeAddrHashHex,
         });
         await this.save();
+
+        try {
+          await provider.bumpTransaction(bump.bumpHex);
+        } catch (err) {
+          orig.replacedByTxid = undefined;
+          this.pendingTxs.delete(bump.txid);
+          await this.save();
+          throw err;
+        }
         this.emit('tx:bumped', { oldTxid: orig.txid, bump });
       }
 
@@ -924,6 +1092,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
         txid: p.txid,
         txHex: p.txHex,
         createdAtUnix: p.createdAtUnix,
+        broadcastHeight: p.broadcastHeight,
         feeGrains: p.feeGrains.toString(),
         sizeBytes: p.sizeBytes,
         spentOutpoints: p.spentOutpoints.map((op) => ({

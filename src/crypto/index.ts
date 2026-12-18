@@ -219,6 +219,30 @@ export async function parseAddress(
   }, InvalidAddressError);
 }
 
+/**
+ * Explicitly parse a legacy unchecksummed, network-agnostic Scruple address (`xsl1:<64-hex>` / `xsl2:<64-hex>`).
+ * Network-aware flows MUST prefer `parseAddress(addr, expectedNetwork)` which rejects legacy formats.
+ */
+export async function parseLegacyAddress(address: string): Promise<ParsedAddress> {
+  const w = await initScrupleCrypto();
+  return wrapError(() => {
+    const raw = JSON.parse(w.parse_legacy_address_js(address)) as {
+      version: number;
+      addr_hash_hex: string;
+      network: NetworkId | null;
+      is_bech32m: boolean;
+      legacy_address: string;
+    };
+    return {
+      version: raw.version,
+      addrHashHex: raw.addr_hash_hex,
+      network: undefined,
+      isBech32m: false,
+      legacyAddress: raw.legacy_address,
+    };
+  }, InvalidAddressError);
+}
+
 export async function validateAddress(
   address: string,
   expectedNetwork?: NetworkId,
@@ -458,18 +482,36 @@ export async function decodeTxBump(
 export async function encryptWalletEnvelope(
   walletJson: string | object,
   passphrase: string,
+  storageContext?: string,
 ): Promise<string> {
   const w = await initScrupleCrypto();
   const payload = typeof walletJson === 'string' ? walletJson : JSON.stringify(walletJson);
-  return wrapError(() => w.encrypt_wallet_envelope_js(payload, passphrase));
+  return wrapError(() => w.encrypt_wallet_envelope_js(payload, passphrase, storageContext));
 }
 
+/**
+ * Strictly decrypt an Argon2id + ChaCha20-Poly1305 encrypted `WalletFileEnvelope` v1.
+ * Always REJECTS plaintext (`encrypted: false`) envelopes (H2 anti-downgrade) and enforces
+ * `storageContext` AEAD binding when provided.
+ */
 export async function decryptWalletEnvelope(
   envelopeJson: string,
   passphrase: string,
+  expectedStorageContext?: string,
 ): Promise<string> {
   const w = await initScrupleCrypto();
-  return wrapError(() => w.decrypt_wallet_envelope_js(envelopeJson, passphrase));
+  return wrapError(() =>
+    w.decrypt_encrypted_wallet_envelope_js(envelopeJson, passphrase, expectedStorageContext),
+  );
+}
+
+/**
+ * Explicitly parse a plaintext (`encrypted: false`) `WalletFileEnvelope` v1 for migration/import.
+ * Rejects encrypted envelopes.
+ */
+export async function parsePlaintextWalletEnvelope(envelopeJson: string): Promise<string> {
+  const w = await initScrupleCrypto();
+  return wrapError(() => w.parse_plaintext_wallet_envelope_js(envelopeJson));
 }
 
 // ================================================================================================
@@ -564,13 +606,25 @@ export async function verifyMintQuoteAttestation(
   );
 }
 
+export interface EpochFreshnessOptions {
+  minEpochId?: bigint | number;
+  minEpochTimestamp?: bigint | number;
+}
+
 export async function verifyMerkleRootAttestation(
   info: FederationInfo,
   root: MerkleRootResponse,
+  freshness?: EpochFreshnessOptions,
 ): Promise<void> {
   const w = await initScrupleCrypto();
   wrapError(
-    () => w.ecash_verify_merkle_root(JSON.stringify(info), JSON.stringify(root)),
+    () =>
+      w.ecash_verify_merkle_root(
+        JSON.stringify(info),
+        JSON.stringify(root),
+        freshness?.minEpochId?.toString(),
+        freshness?.minEpochTimestamp?.toString(),
+      ),
     AttestationError,
   );
 }
@@ -579,10 +633,20 @@ export async function verifyMintResponseAttestation(
   info: FederationInfo,
   resp: MintResponse,
   expectedLeafCount: number,
+  options?: EpochFreshnessOptions & { expectedQuoteId?: string; expectedTreeId?: number },
 ): Promise<void> {
   const w = await initScrupleCrypto();
   wrapError(
-    () => w.ecash_verify_mint_response(JSON.stringify(info), JSON.stringify(resp), expectedLeafCount),
+    () =>
+      w.ecash_verify_mint_response(
+        JSON.stringify(info),
+        JSON.stringify(resp),
+        expectedLeafCount,
+        options?.expectedQuoteId,
+        options?.expectedTreeId,
+        options?.minEpochId?.toString(),
+        options?.minEpochTimestamp?.toString(),
+      ),
     AttestationError,
   );
 }
@@ -593,6 +657,7 @@ export async function verifySwapResponseAttestation(
   expectedLeafCount: number,
   expectedRequestId: string,
   expectedOutTreeId: number,
+  freshness?: EpochFreshnessOptions,
 ): Promise<void> {
   const w = await initScrupleCrypto();
   wrapError(
@@ -603,18 +668,30 @@ export async function verifySwapResponseAttestation(
         expectedLeafCount,
         expectedRequestId,
         expectedOutTreeId,
+        freshness?.minEpochId?.toString(),
+        freshness?.minEpochTimestamp?.toString(),
       ),
     AttestationError,
   );
 }
 
+/**
+ * Verify a 1,024-leaf privacy subtree against a MANDATORY ML-DSA-65 quorum-attested
+ * `MerkleRootResponse` (H3) and extract the verified depth-28 Merkle inclusion path.
+ */
 export async function verifyAndExtractSubtreePath(
   info: FederationInfo,
   subtree: MerkleSubtreeResponse,
+  attestedRoot: MerkleRootResponse,
   leafIndex: number,
   expectedCommitmentHex: string,
-  attestedRoot?: MerkleRootResponse,
+  freshness?: EpochFreshnessOptions,
 ): Promise<string[]> {
+  if (!attestedRoot) {
+    throw new AttestationError(
+      'attestedRoot is required for verifyAndExtractSubtreePath (unverified subtree extraction is forbidden)',
+    );
+  }
   const w = await initScrupleCrypto();
   return wrapError(
     () =>
@@ -622,9 +699,11 @@ export async function verifyAndExtractSubtreePath(
         w.ecash_verify_and_extract_subtree_path(
           JSON.stringify(info),
           JSON.stringify(subtree),
-          attestedRoot ? JSON.stringify(attestedRoot) : undefined,
+          JSON.stringify(attestedRoot),
           leafIndex,
           expectedCommitmentHex,
+          freshness?.minEpochId?.toString(),
+          freshness?.minEpochTimestamp?.toString(),
         ),
       ) as string[],
     AttestationError,

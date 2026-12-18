@@ -563,8 +563,8 @@ describe('End-to-End Unified ScrupleWallet + SIP-0002 EcashWallet (Real ML-DSA-6
     expect(sentBearer.token.startsWith('scashA')).toBe(true);
     expect(alice.ecash.getBalance(fed.federation_id)).toBe(69_999_999n); // 1 grain swap fee
 
-    // Bob auto-joins the federation and performs mandatory STARK swap-on-receipt!
-    const bobReceived = await bob.receive(sentBearer.token);
+    // Bob explicitly opts in to auto-join (pinned to token's fed_id) and performs mandatory STARK swap-on-receipt!
+    const bobReceived = await bob.receive(sentBearer.token, { autoJoinFederation: true });
     expect(bobReceived.receivedGrains).toBe(29_999_999n);
     expect(bob.getBalance(fed.federation_id)).toBe(29_999_999n);
 
@@ -595,8 +595,8 @@ describe('End-to-End Unified ScrupleWallet + SIP-0002 EcashWallet (Real ML-DSA-6
     );
     expect(meltDest.startsWith('txsl1p')).toBe(true);
     expect(melt.state).toBe('CONFIRMED');
-    // Balance reduced by payout (10,000,000) + fee_reserve (500) + swap_fee (1) = 10,000,501
-    expect(alice.ecash.getBalance(fed.federation_id)).toBe(balanceBeforeMelt - 10_000_501n);
+    // M1: MeltRequest.fee = 0; balance reduced by strictly payout (10,000,000) + fee_reserve (500) = 10,000,500
+    expect(alice.ecash.getBalance(fed.federation_id)).toBe(balanceBeforeMelt - 10_000_500n);
 
     // 6. BIP-39 Deterministic Seed Restore: brand-new wallet from Alice's mnemonic recovers her exact eCash balance!
     const aliceRecovered = await EcashWallet.fromMnemonic(aliceMnemonic, { network: 'testnet' });

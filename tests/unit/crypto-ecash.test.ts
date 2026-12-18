@@ -235,9 +235,9 @@ describe('SIP-0002 Post-Quantum eCash Cryptography, ML-DSA-65 & Winterfell STARK
     const siblings = await verifyAndExtractSubtreePath(
       info,
       subtreeResp,
+      rootResp,
       0,
       prim0.commitmentHex,
-      rootResp,
     );
     expect(siblings).toHaveLength(28);
 

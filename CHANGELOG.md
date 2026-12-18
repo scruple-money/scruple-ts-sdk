@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security & Hardening
+
+- **C1**: Enforced mandatory depth-28 BLAKE3 Merkle inclusion verification against ML-DSA-65 quorum-attested roots for every newly created eCash output leaf (mint claims, internal swaps, receives, melt change/refund outputs, and seed restore).
+- **C2**: Hardened melt settlement with multi-guardian `N - M + 1` quorum cross-checks, strict quote-field binding against `PendingMeltRecord`, and strict Path A vs Path B branching (zero fallthrough).
+- **C3**: Made `verifyTransactionSignatures()` consensus-equivalent to `scruple/src/chain.rs` (rejects zero-auth non-coinbase txs, missing/extra/reordered/duplicate auth entries, malformed multisig, and invalid basis hints).
+- **H1 / M7**: Added multi-guardian quorum reads (`queryQuorum`, `checkStateQuorum`, `getMeltQuoteQuorum`, `restoreHintsMultiGuardian`) and leaf-by-leaf Merkle inclusion verification during `restoreFromSeed()` and `recoverPending()`.
+- **H2**: Blocked plaintext `WalletFileEnvelope` downgrade in `decryptWalletEnvelope()` / `EncryptedStorageAdapter` (added explicit `parsePlaintextWalletEnvelope()` / `OnChainWallet.fromPlaintextEnvelope()` for migration) and bound storage slot keys into ChaCha20-Poly1305 AEAD AAD.
+- **H3 / H4**: Made `attestedRoot` mandatory in `verifyAndExtractSubtreePath()`, rejected zero-output swap/mint responses, and enforced monotonic `epoch_id` / `epoch_timestamp` freshness checks.
+- **H5**: Rejected unchecksummed legacy `xsl1:` / `xsl2:` addresses whenever `expectedNetwork` is passed to `parseAddress()` (added explicit `parseLegacyAddress()` for legacy compatibility).
+- **M1–M6, M8**: Removed swap fee from `melt()` (`fee = 0` parity), added WAL persist-before-broadcast across on-chain and eCash flows, restricted automatic note selection to bearer notes, hardened HTLC validation/preimage persistence/root-attested timestamps, validated lock descriptors & signer pubkeys in the WASM witness builder, added schema/network/fee-cap/RBF-signer checks, enforced multi-input anchor root agreement, and added federation pinning (`expectedFederationId`, opt-in `autoJoinFederation`).
+- **M9 / L1–L5**: Fixed `scrupled` RPC (`mempool_len`, `tip_hash`, string DSProof outpoints, batched `address_history`) and `scruple-electrum` (`/health` `tip_hash`, timeout, strict network validation, public `subscribeDoubleSpendProofs()`) schemas, enforced streaming response byte limits across all HTTP/WS clients, preserved lossless `bigint` precision in Mint JSON requests, and hardened CI/Release workflows with SHA-pinned GitHub Actions, `--locked` Cargo builds, per-job permissions, tag/version checks, and browser bundling checks.
+
 ### Added
 
 - **Post-Quantum Rust → WebAssembly Crypto Engine (`scruple-sdk-wasm`)**:

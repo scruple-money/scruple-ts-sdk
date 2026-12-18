@@ -340,6 +340,7 @@ export interface PendingMeltRecord {
   payoutGrains: bigint;
   feeReserveGrains: bigint;
   feeGrains: bigint;
+  refundMode: 'pathA' | 'pathB';
   inTreeId: number;
   outTreeId: number;
   inputNullifiers: string[];
@@ -359,6 +360,14 @@ export interface PendingMeltRecord {
     hdCounter: number;
   };
   l1Txid?: string;
+  createdAtUnix: number;
+}
+
+export interface HtlcSecretRecord {
+  federationId: string;
+  htlcDigestHex: string;
+  preimageHex: string;
+  amountGrains: bigint;
   createdAtUnix: number;
 }
 

@@ -1,17 +1,22 @@
 /**
  * Multi-Federation SIP-0002 v1.1 Post-Quantum eCash Wallet (`EcashWallet`).
  *
- * Implements:
- * - Strict federation verification (`3M > 2N` BFT quorum, deterministic `federation_id`,
- *   NIST FIPS-204 ML-DSA-65 quorum attestations on every quote/root/mint/swap response)
- * - Privacy-preserving 1,024-leaf Merkle subtree sync (`GET /v1/merkle/subtree/{tree}/{bucket}`)
- * - Owner-authenticated minting (SQIsign claim keypair + ChaCha20-Poly1305 recovery hints)
- * - Winterfell FRI STARK swaps, sends (`scashA...` bearer, P2PK, context-bound P2PK),
- *   and mandatory swap-on-receipt (`receive`)
- * - Confirmation-atomic melting (Path A clean un-spend & Path B BFT refund-note mint)
- * - Post-quantum BLAKE3 + SQIsign HTLCs (`createHtlcInvoice`, `createHtlcNote`, `claimHtlc`, `refundHtlc`)
- * - Privacy-padded BIP-39 deterministic seed recovery (`restoreFromSeed`), crash recovery (`recoverPending`),
- *   and retired-tree migration (`migrateRetiredTrees`)
+ * Security-hardened per audit findings C1, C2, H1, H3, H4, M1–M8:
+ * - C1: Mandatory depth-28 BLAKE3 Merkle inclusion verification against ML-DSA-65 quorum-attested
+ *   roots for EVERY output leaf (mint, swap, receive, melt change/refund, and seed restore)
+ * - C2: Multi-guardian `N - M + 1` quorum melt settlement, strict quote-field binding against
+ *   `PendingMeltRecord`, strict Path A vs Path B state machine (zero fallthrough), and verified
+ *   inclusion of change/refund leaves
+ * - H1 / M7: Multi-guardian quorum reads on `/v1/checkstate`, `/v1/melt/quote`, and `/v1/restore`
+ * - H4: Monotonic `attestedEpochId` & `attestedEpochTimestamp` tracking per federation
+ * - M1: Melt fee parity (`MeltRequest.fee = 0`, selection = `payout + feeReserve`)
+ * - M2: WAL persist-before-broadcast for HD counters, mint quotes, and pending melts
+ * - M3: Lock-aware note selection (bearer notes only for bearer sends/melts/consolidations)
+ * - M4: HTLC parity (root-attested timestamp, positive/non-overflow locktime, persisted preimages,
+ *   `verifyIncomingHtlc` using `verifyHtlcLocktimeMargin`)
+ * - M6: Strict schema/version/network validation on `load()` & multi-input root agreement enforcement
+ * - M8: Federation pinning (`expectedFederationId`, immutable guardian key pinning on sync,
+ *   and `autoJoinFederation` defaults to `false` on `receive()`)
  */
 
 import {
@@ -57,6 +62,7 @@ import type {
   EcashNote,
   FederationInfo,
   HtlcInvoice,
+  HtlcSecretRecord,
   LockDescriptor,
   MeltQuote,
   MeltResponse,
@@ -81,15 +87,15 @@ export const RESTORE_SAFETY_MARGIN = 16;
 export const DEFAULT_RESTORE_GAP_LIMIT = 200;
 export const MAX_REASONABLE_SWAP_FEE_GRAINS = 100_000n;
 export const MIN_HTLC_LOCKTIME_MARGIN_SECS = 300n;
+const MAX_NOTE_AMOUNT_EXCLUSIVE = 1n << 62n;
 const SUBTREE_SYNC_MAX_ATTEMPTS = 4;
+const MULTI_INPUT_ROOT_MAX_ATTEMPTS = 3;
 
 export interface EcashWalletOptions {
   network: NetworkId;
   storage?: StorageAdapter;
   storageKey?: string;
-  /** Custom `fetch` implementation passed to `ScrupleMintClient` instances. */
   fetch?: typeof globalThis.fetch;
-  /** Default HTTP timeout in ms for mint requests (default: 20,000). */
   timeoutMs?: number;
 }
 
@@ -106,6 +112,8 @@ interface StoredFederationRecord {
   info: FederationInfo;
   gatewayUrls: string[];
   lastSyncedUnix: number;
+  /** Strictly ML-DSA-65 root-attested monotonic epoch ID & timestamp (never raw `/v1/info`!). */
+  attestedEpochId: number;
   attestedEpochTimestamp: number;
 }
 
@@ -114,9 +122,7 @@ interface PersistedEcashState {
   network: NetworkId;
   masterSeedHex: string;
   federations: Record<string, StoredFederationRecord>;
-  /** Monotonic HD note secret counter per `${federationId}:${treeId}`. NEVER resets on restore. */
   noteCounters: Record<string, number>;
-  /** Monotonic mint-claim SQIsign key counter per `${federationId}`. */
   mintClaimCounters: Record<string, number>;
   notes: Array<Omit<EcashNote, 'amount'> & { amount: string }>;
   pendingMintQuotes: Array<Omit<PendingMintQuoteRecord, 'amountGrains'> & { amountGrains: string }>;
@@ -128,6 +134,7 @@ interface PersistedEcashState {
     payoutGrains: string;
     feeReserveGrains: string;
     feeGrains: string;
+    refundMode: 'pathA' | 'pathB';
     inTreeId: number;
     outTreeId: number;
     inputNullifiers: string[];
@@ -149,6 +156,7 @@ interface PersistedEcashState {
     l1Txid?: string;
     createdAtUnix: number;
   }>;
+  htlcSecrets?: Array<Omit<HtlcSecretRecord, 'amountGrains'> & { amountGrains: string }>;
 }
 
 /** Verify SIP-0002 §7.1 cross-federation HTLC locktime safety margin. */
@@ -171,6 +179,40 @@ export function verifyHtlcLocktimeMargin(
   }
 }
 
+function validatePersistedEcashState(
+  raw: unknown,
+  expectedNetwork: NetworkId,
+): PersistedEcashState {
+  if (!raw || typeof raw !== 'object') {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Stored eCash wallet state is not an object');
+  }
+  const s = raw as Record<string, unknown>;
+  if (s.version !== 1) {
+    throw new ScrupleError(
+      'INVALID_WALLET_STATE',
+      `Unsupported eCash wallet state version: ${String(s.version)}`,
+    );
+  }
+  if (s.network !== expectedNetwork) {
+    throw new ScrupleError(
+      'NETWORK_MISMATCH',
+      `Stored eCash wallet network "${String(s.network)}" does not match expected "${expectedNetwork}"`,
+    );
+  }
+  if (typeof s.masterSeedHex !== 'string' || !/^[0-9a-fA-F]{128}$/.test(s.masterSeedHex)) {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Invalid or missing masterSeedHex');
+  }
+  if (!s.federations || typeof s.federations !== 'object' || !Array.isArray(s.notes)) {
+    throw new ScrupleError('INVALID_WALLET_STATE', 'Malformed stored eCash wallet structure');
+  }
+  return s as unknown as PersistedEcashState;
+}
+
+/** Honest-intersection quorum size `N - M + 1` (at least 1 honest guardian in any BFT set). */
+function readQuorumSize(info: FederationInfo): number {
+  return Math.max(1, info.custody.guardians_total - info.custody.threshold + 1);
+}
+
 export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   readonly network: NetworkId;
 
@@ -187,6 +229,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   private notes: EcashNote[] = [];
   private pendingMintQuotes = new Map<string, PendingMintQuoteRecord>();
   private pendingMelts = new Map<string, PendingMeltRecord>();
+  private htlcSecrets = new Map<string, HtlcSecretRecord>();
   private cachedUserLockKeypair: { pubkeyHex: string; secretKeyHex: string } | null = null;
 
   private constructor(state: PersistedEcashState, options: EcashWalletOptions) {
@@ -196,29 +239,42 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     this.storageKey = options.storageKey ?? `ecash:${options.network}`;
     this.fetchImpl = options.fetch;
     this.timeoutMs = options.timeoutMs;
-    this.masterSeedHex = state.masterSeedHex;
+    this.masterSeedHex = state.masterSeedHex.toLowerCase();
 
     for (const [fedId, rec] of Object.entries(state.federations)) {
-      this.federations.set(fedId.toLowerCase(), rec);
+      this.federations.set(fedId.toLowerCase(), {
+        ...rec,
+        attestedEpochId: rec.attestedEpochId ?? 0,
+        attestedEpochTimestamp: rec.attestedEpochTimestamp ?? 0,
+      });
     }
-    for (const [k, v] of Object.entries(state.noteCounters)) {
+    for (const [k, v] of Object.entries(state.noteCounters ?? {})) {
       this.noteCounters.set(k, v);
     }
-    for (const [k, v] of Object.entries(state.mintClaimCounters)) {
+    for (const [k, v] of Object.entries(state.mintClaimCounters ?? {})) {
       this.mintClaimCounters.set(k, v);
     }
-    this.notes = state.notes.map((n) => ({ ...n, amount: BigInt(n.amount) }));
-    for (const q of state.pendingMintQuotes) {
+    this.notes = (state.notes ?? []).map((n) => ({ ...n, amount: BigInt(n.amount) }));
+    for (const q of state.pendingMintQuotes ?? []) {
       this.pendingMintQuotes.set(q.quoteId, { ...q, amountGrains: BigInt(q.amountGrains) });
     }
-    for (const m of state.pendingMelts) {
+    for (const m of state.pendingMelts ?? []) {
       this.pendingMelts.set(m.quoteId, {
         ...m,
+        refundMode: m.refundMode ?? (m.refundNote ? 'pathB' : 'pathA'),
         payoutGrains: BigInt(m.payoutGrains),
         feeReserveGrains: BigInt(m.feeReserveGrains),
         feeGrains: BigInt(m.feeGrains),
         changeNotes: m.changeNotes.map((c) => ({ ...c, amount: BigInt(c.amount) })),
-        refundNote: m.refundNote ? { ...m.refundNote, amount: BigInt(m.refundNote.amount) } : undefined,
+        refundNote: m.refundNote
+          ? { ...m.refundNote, amount: BigInt(m.refundNote.amount) }
+          : undefined,
+      });
+    }
+    for (const h of state.htlcSecrets ?? []) {
+      this.htlcSecrets.set(h.htlcDigestHex.toLowerCase(), {
+        ...h,
+        amountGrains: BigInt(h.amountGrains),
       });
     }
   }
@@ -250,6 +306,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       notes: [],
       pendingMintQuotes: [],
       pendingMelts: [],
+      htlcSecrets: [],
     };
     const wallet = new EcashWallet(state, options);
     await wallet.save();
@@ -261,10 +318,10 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     const storageKey = options.storageKey ?? `ecash:${options.network}`;
     const raw = await storage.get(storageKey);
     if (!raw) return null;
-    return new EcashWallet(JSON.parse(raw) as PersistedEcashState, options);
+    const state = validatePersistedEcashState(JSON.parse(raw) as unknown, options.network);
+    return new EcashWallet(state, options);
   }
 
-  /** Return this wallet's deterministic 83-byte SQIsign pubkey hex used for P2PK/HTLC locks. */
   async getLockPubkeyHex(): Promise<string> {
     const kp = await this.getUserLockKeypair();
     return kp.pubkeyHex;
@@ -305,25 +362,63 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return this.makeClient(rec.gatewayUrls);
   }
 
-  // ---- Federation Management ----
+  private advanceAttestedEpoch(
+    rec: StoredFederationRecord,
+    epochId: number,
+    epochTimestamp: number,
+  ): void {
+    if (epochId > rec.attestedEpochId) rec.attestedEpochId = epochId;
+    if (epochTimestamp > rec.attestedEpochTimestamp) rec.attestedEpochTimestamp = epochTimestamp;
+  }
+
+  // ---- Federation Management (M8 Pinning + Root-Attested Join) ----
 
   /**
    * Join a SIP-0002 federation by gateway URL.
-   * Cryptographically verifies `3M > 2N` quorum safety, deterministic `federation_id`,
-   * network match, ML-DSA-65 pubkey lengths, and sanity-checks `swap_fee_grains`.
+   *
+   * Security guarantees:
+   * - Verifies `3M > 2N` quorum safety, deterministic `federation_id`, network match, ML-DSA-65
+   *   guardian keys, and swap fee ceiling.
+   * - M8: Supports optional `expectedFederationId` pinning (recommended for production wallets).
+   * - Fetches and cryptographically verifies the active Merkle root's ML-DSA-65 quorum attestation
+   *   before accepting the federation (establishing a root-attested `attestedEpochTimestamp`).
    */
-  async joinFederation(gatewayUrl: string): Promise<FederationInfo> {
+  async joinFederation(
+    gatewayUrl: string,
+    options?: { expectedFederationId?: string },
+  ): Promise<FederationInfo> {
     return this.mutex.run(async () => {
       const client = this.makeClient([gatewayUrl]);
       const info = await client.getInfo();
+      if (
+        options?.expectedFederationId &&
+        info.federation_id.toLowerCase() !== options.expectedFederationId.toLowerCase()
+      ) {
+        throw new AttestationError(
+          `Federation ID mismatch: expected pinned ${options.expectedFederationId}, gateway advertised ${info.federation_id}`,
+        );
+      }
+
       await this.validateAndStoreFederation(info, gatewayUrl);
+      const fedId = info.federation_id.toLowerCase();
+      const rec = this.requireFederation(fedId);
+
+      // Verify active Merkle root attestation immediately so we never trust unverified /v1/info timestamps!
+      const fedClient = this.makeClient(rec.gatewayUrls);
+      const rootResp = await fedClient.getMerkleRoot(info.trees.active_tree_id);
+      await verifyMerkleRootAttestation(info, rootResp, {
+        minEpochId: rec.attestedEpochId,
+        minEpochTimestamp: rec.attestedEpochTimestamp,
+      });
+      this.advanceAttestedEpoch(rec, rootResp.epoch_id, rootResp.epoch_timestamp);
+
       await this.save();
       this.emit('federation:joined', info);
       return info;
     });
   }
 
-  /** Refresh federation info and verify its active Merkle root ML-DSA-65 attestation. */
+  /** Refresh federation metadata and verify its active Merkle root ML-DSA-65 attestation. */
   async syncFederation(federationId: string): Promise<FederationInfo> {
     return this.mutex.run(async () => {
       const rec = this.requireFederation(federationId);
@@ -335,13 +430,13 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         );
       }
       await this.validateAndStoreFederation(info, rec.gatewayUrls[0]!);
-      const rootResp = await client.getMerkleRoot(info.trees.active_tree_id);
-      await verifyMerkleRootAttestation(info, rootResp);
       const updated = this.requireFederation(federationId);
-      updated.attestedEpochTimestamp = Math.max(
-        updated.attestedEpochTimestamp,
-        rootResp.epoch_timestamp,
-      );
+      const rootResp = await client.getMerkleRoot(info.trees.active_tree_id);
+      await verifyMerkleRootAttestation(info, rootResp, {
+        minEpochId: updated.attestedEpochId,
+        minEpochTimestamp: updated.attestedEpochTimestamp,
+      });
+      this.advanceAttestedEpoch(updated, rootResp.epoch_id, rootResp.epoch_timestamp);
       await this.save();
       return info;
     });
@@ -360,18 +455,48 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     }
     await verifyFederationInfo(info);
 
+    const fedId = info.federation_id.toLowerCase();
+    const existing = this.federations.get(fedId);
+
+    // M8: Pin immutable federation custody/guardian keys once joined!
+    if (existing) {
+      if (
+        existing.info.custody.threshold !== info.custody.threshold ||
+        existing.info.custody.guardians_total !== info.custody.guardians_total ||
+        existing.info.suite_id !== info.suite_id
+      ) {
+        throw new AttestationError('Pinned federation quorum parameters changed unexpectedly');
+      }
+      const oldKeys = existing.info.custody.guardians
+        .map((g) => `${g.guardian_id}:${g.mldsa65_pk}:${g.cold_master_pk}:${g.hot_master_pk}`)
+        .sort()
+        .join('|');
+      const newKeys = info.custody.guardians
+        .map((g) => `${g.guardian_id}:${g.mldsa65_pk}:${g.cold_master_pk}:${g.hot_master_pk}`)
+        .sort()
+        .join('|');
+      if (oldKeys !== newKeys) {
+        throw new AttestationError('Pinned federation guardian key set changed unexpectedly');
+      }
+    }
+
     const guardianUrls = info.custody.guardians
       .map((g) => g.url)
       .filter((u) => typeof u === 'string' && u.length > 0);
-    const urls = [...new Set([seedUrl.replace(/\/+$/, ''), ...guardianUrls.map((u) => u.replace(/\/+$/, ''))])];
-    const fedId = info.federation_id.toLowerCase();
-    const existing = this.federations.get(fedId);
+    const urls = [
+      ...new Set([
+        seedUrl.replace(/\/+$/, ''),
+        ...guardianUrls.map((u) => u.replace(/\/+$/, '')),
+      ]),
+    ];
 
     this.federations.set(fedId, {
       info,
       gatewayUrls: urls,
       lastSyncedUnix: Math.floor(Date.now() / 1000),
-      attestedEpochTimestamp: Math.max(existing?.attestedEpochTimestamp ?? 0, info.epoch_timestamp),
+      // M4: NEVER seed attestedEpochTimestamp from unverified `/v1/info`!
+      attestedEpochId: existing?.attestedEpochId ?? 0,
+      attestedEpochTimestamp: existing?.attestedEpochTimestamp ?? 0,
     });
   }
 
@@ -385,7 +510,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return this.notes.filter((n) => n.federationId.toLowerCase() === key);
   }
 
-  /** Return detailed balances for every joined federation. */
   getBalances(): EcashFederationBalance[] {
     const out: EcashFederationBalance[] = [];
     for (const [fedId, rec] of this.federations.entries()) {
@@ -427,7 +551,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return out;
   }
 
-  /** Return total spendable eCash balance (across all federations, or for one `federationId`). */
   getBalance(federationId?: string): bigint {
     const target = federationId?.toLowerCase();
     let total = 0n;
@@ -439,44 +562,55 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return total;
   }
 
-  // ---- Privacy-Preserving Subtree Sync ----
+  // ---- Privacy-Preserving Subtree Sync & Mandatory Output Inclusion Verification (C1, H3, M6) ----
 
   private async fetchVerifiedPath(
     federationId: string,
     treeId: number,
     leafIndex: number,
     commitmentHex: string,
-  ): Promise<{ anchorRootHex: string; siblingsHex: string[]; epochTimestamp: number }> {
+  ): Promise<{
+    anchorRootHex: string;
+    siblingsHex: string[];
+    epochId: number;
+    epochTimestamp: number;
+  }> {
     const rec = this.requireFederation(federationId);
     const client = this.makeClient(rec.gatewayUrls);
     const bucketIndex = Math.floor(leafIndex / SUBTREE_BUCKET_SIZE);
 
     for (let attempt = 0; attempt < SUBTREE_SYNC_MAX_ATTEMPTS; attempt++) {
       const rootResp = await client.getMerkleRoot(treeId);
-      await verifyMerkleRootAttestation(rec.info, rootResp);
+      await verifyMerkleRootAttestation(rec.info, rootResp, {
+        minEpochId: rec.attestedEpochId,
+        minEpochTimestamp: rec.attestedEpochTimestamp,
+      });
 
       try {
         const subtree = await client.getMerkleSubtree(treeId, bucketIndex);
         if (subtree.anchor_root !== rootResp.anchor_root) {
-          // Concurrent append advanced the tree between root & subtree fetches — retry.
           continue;
         }
         const siblingsHex = await verifyAndExtractSubtreePath(
           rec.info,
           subtree,
+          rootResp,
           leafIndex,
           commitmentHex,
-          rootResp,
+          {
+            minEpochId: rec.attestedEpochId,
+            minEpochTimestamp: rec.attestedEpochTimestamp,
+          },
         );
+        this.advanceAttestedEpoch(rec, rootResp.epoch_id, rootResp.epoch_timestamp);
         return {
           anchorRootHex: rootResp.anchor_root,
           siblingsHex,
+          epochId: rootResp.epoch_id,
           epochTimestamp: rootResp.epoch_timestamp,
         };
       } catch (err) {
         if (attempt === SUBTREE_SYNC_MAX_ATTEMPTS - 1) {
-          // Fallback to `/v1/merkle/path/{treeId}/{leafIndex}` while still strictly verifying
-          // the ML-DSA-65 attested anchor_root and depth-28 BLAKE3 Merkle inclusion!
           const pathResp = await client.getMerklePath(treeId, leafIndex);
           if (pathResp.anchor_root !== rootResp.anchor_root) {
             throw err;
@@ -490,9 +624,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           if (!valid) {
             throw new AttestationError('Merkle path fallback failed inclusion check');
           }
+          this.advanceAttestedEpoch(rec, rootResp.epoch_id, rootResp.epoch_timestamp);
           return {
             anchorRootHex: rootResp.anchor_root,
             siblingsHex: pathResp.siblings,
+            epochId: rootResp.epoch_id,
             epochTimestamp: rootResp.epoch_timestamp,
           };
         }
@@ -504,28 +640,69 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     );
   }
 
-  // ---- Counter Helpers ----
+  /**
+   * M6: Fetch verified Merkle paths for multiple inputs and guarantee ALL inputs share the
+   * EXACT SAME ML-DSA-65 attested `anchorRootHex` before STARK proving!
+   */
+  private async fetchConsistentInputPaths(
+    federationId: string,
+    treeId: number,
+    inputs: Array<{ leafIndex: number; commitmentHex: string }>,
+  ): Promise<{ anchorRootHex: string; siblingsList: string[][] }> {
+    for (let attempt = 0; attempt < MULTI_INPUT_ROOT_MAX_ATTEMPTS; attempt++) {
+      const paths = await Promise.all(
+        inputs.map((inp) =>
+          this.fetchVerifiedPath(federationId, treeId, inp.leafIndex, inp.commitmentHex),
+        ),
+      );
+      const anchorRootHex = paths[0]!.anchorRootHex;
+      if (paths.every((p) => p.anchorRootHex === anchorRootHex)) {
+        return {
+          anchorRootHex,
+          siblingsList: paths.map((p) => p.siblingsHex),
+        };
+      }
+    }
+    throw new AttestationError(
+      `Input Merkle paths failed to converge to a single attested anchor_root after ${MULTI_INPUT_ROOT_MAX_ATTEMPTS} attempts`,
+    );
+  }
 
-  private nextNoteCounter(federationId: string, treeId: number): number {
+  /**
+   * C1: Cryptographically verify that EVERY newly created output leaf is actually committed
+   * in the federation's Merkle tree at its claimed `leafIndex` under an ML-DSA-65 quorum-attested
+   * root before accepting or persisting the note!
+   */
+  private async verifyOutputLeafInclusions(
+    federationId: string,
+    treeId: number,
+    outputs: Array<{ leafIndex: number; commitmentHex: string }>,
+  ): Promise<void> {
+    for (const out of outputs) {
+      await this.fetchVerifiedPath(federationId, treeId, out.leafIndex, out.commitmentHex);
+    }
+  }
+
+  // ---- Durable Counter Helpers (M2) ----
+
+  private async allocateNoteCounter(federationId: string, treeId: number): Promise<number> {
     const key = `${federationId.toLowerCase()}:${treeId}`;
     const cur = this.noteCounters.get(key) ?? 0;
     this.noteCounters.set(key, cur + 1);
+    await this.save(); // M2: Durably reserve HD counter BEFORE network broadcast!
     return cur;
   }
 
-  private nextMintClaimCounter(federationId: string): number {
+  private async allocateMintClaimCounter(federationId: string): Promise<number> {
     const key = federationId.toLowerCase();
     const cur = this.mintClaimCounters.get(key) ?? 0;
     this.mintClaimCounters.set(key, cur + 1);
+    await this.save(); // M2: Durably reserve claim key index BEFORE requesting quote!
     return cur;
   }
 
   // ---- Minting (L1 XSL -> eCash) ----
 
-  /**
-   * Request a deposit quote to mint eCash from Scruple L1.
-   * Derives a fresh per-quote SQIsign `claim_pubkey` and verifies `>= M` ML-DSA-65 guardian sigs.
-   */
   async requestMintQuote(federationId: string, amountGrains: bigint): Promise<MintQuote> {
     return this.mutex.run(async () => {
       const rec = this.requireFederation(federationId);
@@ -542,13 +719,15 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         );
       }
 
-      const claimIdx = this.nextMintClaimCounter(federationId);
+      const claimIdx = await this.allocateMintClaimCounter(federationId);
       const claimKp = await deriveMintClaimKeypair(this.masterSeedHex, federationId, claimIdx);
       const client = this.makeClient(rec.gatewayUrls);
       const quote = await client.createMintQuote(amountGrains, claimKp.pubkeyHex);
 
-      // Verify owner binding + ML-DSA-65 quorum attestation before ever presenting deposit address!
-      if (quote.claim_pubkey && quote.claim_pubkey.toLowerCase() !== claimKp.pubkeyHex.toLowerCase()) {
+      if (
+        quote.claim_pubkey &&
+        quote.claim_pubkey.toLowerCase() !== claimKp.pubkeyHex.toLowerCase()
+      ) {
         throw new AttestationError('MintQuote claim_pubkey does not match wallet claim key');
       }
       await verifyMintQuoteAttestation(rec.info, quote);
@@ -570,22 +749,21 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  /** Poll current L1 deposit status of a mint quote. */
   async pollMintQuote(federationId: string, quoteId: string): Promise<MintQuote> {
-    const client = this.getClientForFederation(federationId);
+    const rec = this.requireFederation(federationId);
+    const client = this.makeClient(rec.gatewayUrls);
     const quote = await client.getMintQuote(quoteId);
     const pending = this.pendingMintQuotes.get(quoteId);
     if (pending) {
+      if (quote.quote_id !== pending.quoteId || quote.address !== pending.address) {
+        throw new AttestationError('MintQuote response fields do not match local pending quote');
+      }
       pending.state = quote.state;
       await this.save();
     }
     return quote;
   }
 
-  /**
-   * Claim a `PAID` mint quote, signing with the quote's bound SQIsign claim key, attaching a
-   * ChaCha20-Poly1305 recovery hint, and verifying the `MintResponse` ML-DSA-65 attestation.
-   */
   async claimMintQuote(federationId: string, quoteId: string): Promise<EcashNote[]> {
     return this.mutex.run(async () => {
       const rec = this.requireFederation(federationId);
@@ -612,7 +790,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         pending.claimKeyIndex,
       );
       const treeId = rec.info.trees.active_tree_id;
-      const counter = this.nextNoteCounter(federationId, treeId);
+      const counter = await this.allocateNoteCounter(federationId, treeId);
       const derived = await deriveEcashNoteSecret(this.masterSeedHex, federationId, treeId, counter);
       const hint = await encryptRecoveryHint(derived.secretHex, credited, BEARER_LOCK_HASH_HEX);
 
@@ -640,7 +818,13 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         outputs,
         claim_sig: claimSig,
       });
-      await verifyMintResponseAttestation(rec.info, resp, outputs.length);
+      await verifyMintResponseAttestation(rec.info, resp, outputs.length, {
+        expectedQuoteId: quoteId,
+        expectedTreeId: treeId,
+        minEpochId: rec.attestedEpochId,
+        minEpochTimestamp: rec.attestedEpochTimestamp,
+      });
+      this.advanceAttestedEpoch(rec, resp.epoch_id, resp.epoch_timestamp);
 
       const prim = await computeNotePrimitives({
         federationId,
@@ -649,6 +833,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         lockHashHex: BEARER_LOCK_HASH_HEX,
         secretHex: derived.secretHex,
       });
+
+      // C1: Mandatory Merkle inclusion verification of the newly minted leaf under an attested root!
+      await this.verifyOutputLeafInclusions(federationId, treeId, [
+        { leafIndex: resp.leaf_indices[0]!, commitmentHex: prim.commitmentHex },
+      ]);
 
       const note: EcashNote = {
         federationId: federationId.toLowerCase(),
@@ -672,7 +861,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  /** Poll a mint quote until `PAID` (optionally auto-claiming when paid). */
   async watchMintQuote(
     federationId: string,
     quoteId: string,
@@ -689,10 +877,17 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       const quote = await this.pollMintQuote(federationId, quoteId);
       options?.onUpdate?.(quote);
       if (quote.state === 'PAID') {
-        const notes = options?.autoClaim !== false ? await this.claimMintQuote(federationId, quoteId) : undefined;
+        const notes =
+          options?.autoClaim !== false
+            ? await this.claimMintQuote(federationId, quoteId)
+            : undefined;
         return { quote, notes };
       }
-      if (quote.state === 'ISSUED' || quote.state === 'EXPIRED' || quote.state === 'DOUBLE_SPEND_DETECTED') {
+      if (
+        quote.state === 'ISSUED' ||
+        quote.state === 'EXPIRED' ||
+        quote.state === 'DOUBLE_SPEND_DETECTED'
+      ) {
         return { quote };
       }
       await new Promise((r) => setTimeout(r, interval));
@@ -700,24 +895,27 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     throw new ScrupleError('WATCH_TIMEOUT', `Timed out waiting for mint quote ${quoteId}`);
   }
 
-  // ---- Internal Note Selection & Consolidation ----
+  // ---- Lock-Aware Note Selection & Consolidation (M3) ----
 
-  private selectNotesForAmount(
+  /** M3: Strictly selects UNSPENT **bearer** notes (`lockHashHex === BEARER_LOCK_HASH_HEX`). */
+  private selectUnspentBearerNotes(
     federationId: string,
     requiredGrains: bigint,
   ): { treeId: number; selected: EcashNote[] } {
     const fedId = federationId.toLowerCase();
-    const unspent = this.notes.filter(
-      (n) => n.federationId.toLowerCase() === fedId && n.state === 'UNSPENT',
+    const unspentBearer = this.notes.filter(
+      (n) =>
+        n.federationId.toLowerCase() === fedId &&
+        n.state === 'UNSPENT' &&
+        n.lockHashHex.toLowerCase() === BEARER_LOCK_HASH_HEX,
     );
-    const totalAvailable = unspent.reduce((acc, n) => acc + n.amount, 0n);
+    const totalAvailable = unspentBearer.reduce((acc, n) => acc + n.amount, 0n);
     if (totalAvailable < requiredGrains) {
       throw new InsufficientFundsError(totalAvailable, requiredGrains);
     }
 
-    // Group by treeId (SIP-0002 swap/melt inputs must share a single `in_tree_id`).
     const byTree = new Map<number, EcashNote[]>();
-    for (const n of unspent) {
+    for (const n of unspentBearer) {
       const arr = byTree.get(n.treeId) ?? [];
       arr.push(n);
       byTree.set(n.treeId, arr);
@@ -739,22 +937,23 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
 
     throw new ScrupleError(
       'CONSOLIDATION_REQUIRED',
-      `Available balance (${totalAvailable}) is fragmented across > ${MAX_SWAP_INPUTS} notes or multiple trees; call consolidateNotes() first.`,
+      `Available bearer balance (${totalAvailable}) is fragmented across > ${MAX_SWAP_INPUTS} notes or multiple trees; call consolidateNotes() first.`,
     );
   }
 
-  /** Consolidate up to 4 small notes in a tree into 1 fresh note in `active_tree_id`. */
   async consolidateNotes(federationId: string, treeId?: number): Promise<EcashNote | null> {
     return this.mutex.run(async () => {
       const rec = this.requireFederation(federationId);
       const fedId = federationId.toLowerCase();
       const targetTree = treeId ?? rec.info.trees.active_tree_id;
+      // M3: Only consolidate bearer notes so locked P2PK/HTLC notes are never passed with bearer auth.
       const candidates = this.notes
         .filter(
           (n) =>
             n.federationId.toLowerCase() === fedId &&
             n.state === 'UNSPENT' &&
-            n.treeId === targetTree,
+            n.treeId === targetTree &&
+            n.lockHashHex.toLowerCase() === BEARER_LOCK_HASH_HEX,
         )
         .sort((a, b) => (a.amount < b.amount ? -1 : 1))
         .slice(0, MAX_SWAP_INPUTS);
@@ -801,26 +1000,19 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     const rec = this.requireFederation(federationId);
     const client = this.makeClient(rec.gatewayUrls);
 
-    // Fetch verified Merkle paths for all inputs against a consistent anchor root.
-    const paths = await Promise.all(
-      inputNotes.map((n) => this.fetchVerifiedPath(federationId, inTreeId, n.leafIndex, n.commitmentHex)),
+    // M6: Guarantee ALL input Merkle paths share the EXACT SAME attested anchor_root!
+    const { anchorRootHex, siblingsList } = await this.fetchConsistentInputPaths(
+      federationId,
+      inTreeId,
+      inputNotes.map((n) => ({ leafIndex: n.leafIndex, commitmentHex: n.commitmentHex })),
     );
-    const anchorRootHex = paths[0]!.anchorRootHex;
-    // If concurrent appends caused paths to have different anchor roots, re-sync all inputs once.
-    const finalPaths = paths.every((p) => p.anchorRootHex === anchorRootHex)
-      ? paths
-      : await Promise.all(
-          inputNotes.map((n) =>
-            this.fetchVerifiedPath(federationId, inTreeId, n.leafIndex, n.commitmentHex),
-          ),
-        );
 
     const proveInputs: ProveInputNote[] = inputNotes.map((n, idx) => ({
       amount: n.amount,
       lockHashHex: n.lockHashHex,
       secretHex: n.secretHex,
       leafIndex: n.leafIndex,
-      merkleSiblingsHex: finalPaths[idx]!.siblingsHex,
+      merkleSiblingsHex: siblingsList[idx]!,
       lockAuth: { mode: 'bearer' },
     }));
 
@@ -842,7 +1034,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       let recoveryHint = undefined;
 
       if (spec.saveToWallet) {
-        hdCounter = this.nextNoteCounter(federationId, outTreeId);
+        hdCounter = await this.allocateNoteCounter(federationId, outTreeId);
         const derived = await deriveEcashNoteSecret(
           this.masterSeedHex,
           federationId,
@@ -881,44 +1073,83 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       });
     }
 
-    const requestId = `swap_${randomHex(16)}`;
-    const swapReq = await prepareAndProveSwap({
-      federationId,
-      requestId,
-      inTreeId,
-      outTreeId,
-      anchorRootHex: finalPaths[0]!.anchorRootHex,
-      feeGrains,
-      inputs: proveInputs,
-      outputs: preparedOutputs.map((o) => o.proveOut),
-    });
-
-    const resp = await client.submitSwap(swapReq);
-    await verifySwapResponseAttestation(rec.info, resp, preparedOutputs.length, requestId, outTreeId);
-
-    // Mark spent inputs as SPENT.
-    const spentNfs = new Set(inputNotes.map((n) => n.nullifierHex));
+    // M2: Mark inputs PENDING_SEND and persist WAL BEFORE proving & network broadcast!
+    const inputNfs = new Set(inputNotes.map((n) => n.nullifierHex));
     for (const n of this.notes) {
-      if (spentNfs.has(n.nullifierHex)) {
-        n.state = 'SPENT';
+      if (inputNfs.has(n.nullifierHex)) n.state = 'PENDING_SEND';
+    }
+    await this.save();
+
+    const requestId = `swap_${randomHex(16)}`;
+    let resp;
+    try {
+      const swapReq = await prepareAndProveSwap({
+        federationId,
+        requestId,
+        inTreeId,
+        outTreeId,
+        anchorRootHex,
+        feeGrains,
+        inputs: proveInputs,
+        outputs: preparedOutputs.map((o) => o.proveOut),
+      });
+      resp = await client.submitSwap(swapReq);
+    } catch (err) {
+      // Restore inputs only if swap did not settle (caller can run recoverPending if unsure).
+      for (const n of this.notes) {
+        if (inputNfs.has(n.nullifierHex)) n.state = 'UNSPENT';
       }
+      await this.save();
+      throw err;
+    }
+
+    await verifySwapResponseAttestation(
+      rec.info,
+      resp,
+      preparedOutputs.length,
+      requestId,
+      outTreeId,
+      {
+        minEpochId: rec.attestedEpochId,
+        minEpochTimestamp: rec.attestedEpochTimestamp,
+      },
+    );
+    this.advanceAttestedEpoch(rec, resp.epoch_id, resp.epoch_timestamp);
+
+    const outputPrims = await Promise.all(
+      preparedOutputs.map((o) =>
+        computeNotePrimitives({
+          federationId,
+          treeId: outTreeId,
+          amountGrains: o.amount,
+          lockHashHex: o.lockHashHex,
+          secretHex: o.secretHex,
+        }),
+      ),
+    );
+
+    // C1: Mandatory Merkle inclusion verification for EVERY output leaf before persisting!
+    await this.verifyOutputLeafInclusions(
+      federationId,
+      outTreeId,
+      preparedOutputs.map((_, i) => ({
+        leafIndex: resp.leaf_indices[i]!,
+        commitmentHex: outputPrims[i]!.commitmentHex,
+      })),
+    );
+
+    for (const n of this.notes) {
+      if (inputNfs.has(n.nullifierHex)) n.state = 'SPENT';
     }
 
     const createdNotes: EcashNote[] = [];
     for (let i = 0; i < preparedOutputs.length; i++) {
       const o = preparedOutputs[i]!;
-      const leafIndex = resp.leaf_indices[i]!;
-      const prim = await computeNotePrimitives({
-        federationId,
-        treeId: outTreeId,
-        amountGrains: o.amount,
-        lockHashHex: o.lockHashHex,
-        secretHex: o.secretHex,
-      });
+      const prim = outputPrims[i]!;
       const note: EcashNote = {
         federationId: federationId.toLowerCase(),
         treeId: outTreeId,
-        leafIndex,
+        leafIndex: resp.leaf_indices[i]!,
         amount: o.amount,
         secretHex: o.secretHex,
         noteIdHex: prim.noteIdHex,
@@ -935,16 +1166,12 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       createdNotes.push(note);
     }
 
-    rec.attestedEpochTimestamp = Math.max(rec.attestedEpochTimestamp, resp.epoch_timestamp);
     await this.save();
     return createdNotes;
   }
 
   // ---- Sending (Bearer, P2PK, Context-Bound P2PK) ----
 
-  /**
-   * Send a portable `scashA...` bearer eCash token via Winterfell FRI STARK `/v1/swap`.
-   */
   async send(
     federationId: string,
     amountGrains: bigint,
@@ -956,10 +1183,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  /**
-   * Send a post-quantum SQIsign P2PK-locked `scashA...` eCash token (optionally context-bound
-   * per SIP-0002 §3.7 for Nostr tips or payment requests).
-   */
   async sendP2pk(
     federationId: string,
     amountGrains: bigint,
@@ -1007,12 +1230,12 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     },
   ): Promise<SendEcashResult> {
     return this.mutex.run(async () => {
-      if (amountGrains <= 0n) {
-        throw new ScrupleError('INVALID_AMOUNT', 'Send amount must be > 0 grains');
+      if (amountGrains <= 0n || amountGrains >= MAX_NOTE_AMOUNT_EXCLUSIVE) {
+        throw new ScrupleError('INVALID_AMOUNT', 'Send amount must be in 1..2^62-1 grains');
       }
       const rec = this.requireFederation(federationId);
       const fee = BigInt(rec.info.fees.swap_fee_grains);
-      const { treeId, selected } = this.selectNotesForAmount(federationId, amountGrains + fee);
+      const { treeId, selected } = this.selectUnspentBearerNotes(federationId, amountGrains + fee);
       const totalIn = selected.reduce((acc, n) => acc + n.amount, 0n);
       const changeGrains = totalIn - amountGrains - fee;
 
@@ -1085,18 +1308,19 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  // ---- Receiving (Mandatory Swap-On-Receipt) ----
+  // ---- Receiving (Mandatory Swap-On-Receipt + No Silent TOFU Join) ----
 
-  /** Decode and inspect a `scashA...` token offline without touching the network. */
   async inspectToken(tokenStr: string): Promise<DecodedToken> {
     return decodeEcashToken(tokenStr);
   }
 
   /**
-   * Receive a `scashA...` token by performing SIP-0002's mandatory swap-on-receipt into fresh
-   * HD-recoverable wallet notes via Winterfell FRI STARK `/v1/swap`.
+   * Receive a `scashA...` token via SIP-0002's mandatory swap-on-receipt into fresh HD-recoverable
+   * notes, verifying Merkle inclusion of every received output leaf (C1).
    *
-   * Supports bearer tokens, P2PK claims/refunds, and HTLC claims/refunds.
+   * M8: `autoJoinFederation` defaults to **`false`** — unjoined federations are rejected unless
+   * the caller explicitly opts in with `{ autoJoinFederation: true }` (which still pins
+   * `expectedFederationId: decoded.federationId`).
    */
   async receive(
     tokenStr: string,
@@ -1110,13 +1334,13 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     const fedId = decoded.federationId.toLowerCase();
 
     if (!this.federations.has(fedId)) {
-      if (options?.autoJoinFederation === false) {
+      if (options?.autoJoinFederation !== true) {
         throw new ScrupleError(
           'FEDERATION_NOT_JOINED',
-          `Token belongs to unknown federation ${fedId}`,
+          `Token belongs to unjoined federation ${fedId}. Join explicitly via joinFederation(url, { expectedFederationId }) or pass { autoJoinFederation: true }.`,
         );
       }
-      await this.joinFederation(decoded.gatewayUrl);
+      await this.joinFederation(decoded.gatewayUrl, { expectedFederationId: fedId });
     }
 
     return this.mutex.run(async () => {
@@ -1125,7 +1349,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       const fee = BigInt(rec.info.fees.swap_fee_grains);
       const userKp = await this.getUserLockKeypair();
 
-      // Group token notes by treeId and process in batches of <= MAX_SWAP_INPUTS (4).
       const byTree = new Map<number, typeof decoded.notes>();
       for (const n of decoded.notes) {
         const arr = byTree.get(n.treeId) ?? [];
@@ -1161,10 +1384,14 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
             ),
           );
 
-          const paths = await Promise.all(
-            chunk.map((n, idx) =>
-              this.fetchVerifiedPath(fedId, inTreeId, n.leafIndex, prims[idx]!.commitmentHex),
-            ),
+          // M6: Enforce identical attested anchor_root across all inputs in the batch!
+          const { anchorRootHex, siblingsList } = await this.fetchConsistentInputPaths(
+            fedId,
+            inTreeId,
+            chunk.map((n, idx) => ({
+              leafIndex: n.leafIndex,
+              commitmentHex: prims[idx]!.commitmentHex,
+            })),
           );
 
           const proveInputs: ProveInputNote[] = chunk.map((n, idx) => {
@@ -1190,7 +1417,10 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
                     signerSecretKeyHex: userKp.secretKeyHex,
                   };
                 } else {
-                  if (!options?.htlcPreimageHex) {
+                  const preimageHex =
+                    options?.htlcPreimageHex ??
+                    this.htlcSecrets.get(n.lock.htlcDigestHex.toLowerCase())?.preimageHex;
+                  if (!preimageHex) {
                     throw new ScrupleError(
                       'MISSING_HTLC_PREIMAGE',
                       'HTLC-locked token requires htlcPreimageHex (or refund: true after locktime)',
@@ -1199,7 +1429,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
                   lockAuth = {
                     mode: 'htlcclaim',
                     lockDescHex: n.lockDescHex,
-                    preimageHex: options.htlcPreimageHex,
+                    preimageHex,
                     signerSecretKeyHex: userKp.secretKeyHex,
                   };
                 }
@@ -1211,14 +1441,14 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
               lockHashHex: n.lockHashHex,
               secretHex: n.secretHex,
               leafIndex: n.leafIndex,
-              merkleSiblingsHex: paths[idx]!.siblingsHex,
+              merkleSiblingsHex: siblingsList[idx]!,
               lockAuth,
             };
           });
 
           const outTreeId = rec.info.trees.active_tree_id;
           const outAmount = chunkTotal - fee;
-          const counter = this.nextNoteCounter(fedId, outTreeId);
+          const counter = await this.allocateNoteCounter(fedId, outTreeId);
           const derived = await deriveEcashNoteSecret(this.masterSeedHex, fedId, outTreeId, counter);
           const hint = await encryptRecoveryHint(derived.secretHex, outAmount, BEARER_LOCK_HASH_HEX);
 
@@ -1228,7 +1458,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
             requestId,
             inTreeId,
             outTreeId,
-            anchorRootHex: paths[0]!.anchorRootHex,
+            anchorRootHex,
             feeGrains: fee,
             inputs: proveInputs,
             outputs: [
@@ -1242,7 +1472,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           });
 
           const resp = await client.submitSwap(swapReq);
-          await verifySwapResponseAttestation(rec.info, resp, 1, requestId, outTreeId);
+          await verifySwapResponseAttestation(rec.info, resp, 1, requestId, outTreeId, {
+            minEpochId: rec.attestedEpochId,
+            minEpochTimestamp: rec.attestedEpochTimestamp,
+          });
+          this.advanceAttestedEpoch(rec, resp.epoch_id, resp.epoch_timestamp);
 
           const outPrim = await computeNotePrimitives({
             federationId: fedId,
@@ -1251,6 +1485,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
             lockHashHex: BEARER_LOCK_HASH_HEX,
             secretHex: derived.secretHex,
           });
+
+          // C1: Mandatory Merkle inclusion verification of the newly received leaf!
+          await this.verifyOutputLeafInclusions(fedId, outTreeId, [
+            { leafIndex: resp.leaf_indices[0]!, commitmentHex: outPrim.commitmentHex },
+          ]);
 
           const freshNote: EcashNote = {
             federationId: fedId,
@@ -1285,9 +1524,8 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  // ---- Melting (eCash -> L1 XSL, Confirmation-Atomic Path A & Path B) ----
+  // ---- Melting (eCash -> L1 XSL, C1 + C2 + M1 + M2 Hardened) ----
 
-  /** Request a melt quote to withdraw eCash to a Scruple L1 address. */
   async requestMeltQuote(
     federationId: string,
     toAddress: string,
@@ -1303,14 +1541,19 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       );
     }
     const client = this.makeClient(rec.gatewayUrls);
-    return client.createMeltQuote(toAddress, amountGrains, speed);
+    const quote = await client.createMeltQuote(toAddress, amountGrains, speed);
+    if (quote.address !== toAddress || BigInt(quote.amount_grains) !== amountGrains) {
+      throw new AttestationError('MeltQuote response does not match requested address/amount');
+    }
+    return quote;
   }
 
   /**
    * Submit a STARK-proven melt against `quote`.
    *
-   * - `refundMode: 'pathA'` (default): Clean un-spend on timeout (zero refund note needed; restores 100% of inputs).
-   * - `refundMode: 'pathB'`: Commits a deterministic HD refund note + `refund_recovery_hint` minted on timeout.
+   * - M1: Charges ONLY `payout + fee_reserve` (`MeltRequest.fee = 0`, matching upstream `scruple-cash-wallet`)!
+   * - M2: Durably persists HD counters, `PENDING_MELT` input state, and `PendingMeltRecord` WAL BEFORE broadcast!
+   * - C1 & C2: Verifies quorum settlement and Merkle inclusion proofs for all change/refund outputs!
    */
   async melt(
     federationId: string,
@@ -1324,23 +1567,36 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
 
       const payoutGrains = BigInt(quote.amount_grains);
       const feeReserveGrains = BigInt(quote.fee_reserve_grains);
-      const swapFee = BigInt(rec.info.fees.swap_fee_grains);
-      const totalRequired = payoutGrains + feeReserveGrains + swapFee;
+      // M1: Upstream `MeltRequest.fee = 0`; total required is strictly `payout + fee_reserve`.
+      const meltFee = 0n;
+      const totalRequired = payoutGrains + feeReserveGrains;
+      const refundMode: 'pathA' | 'pathB' = options?.refundMode ?? 'pathA';
 
-      const { treeId: inTreeId, selected } = this.selectNotesForAmount(federationId, totalRequired);
+      const { treeId: inTreeId, selected } = this.selectUnspentBearerNotes(
+        federationId,
+        totalRequired,
+      );
       const totalIn = selected.reduce((acc, n) => acc + n.amount, 0n);
       const changeGrains = totalIn - totalRequired;
       const outTreeId = rec.info.trees.active_tree_id;
 
-      const paths = await Promise.all(
-        selected.map((n) => this.fetchVerifiedPath(federationId, inTreeId, n.leafIndex, n.commitmentHex)),
+      // M6: Guarantee ALL input Merkle paths share the EXACT SAME attested anchor_root!
+      const { anchorRootHex, siblingsList } = await this.fetchConsistentInputPaths(
+        federationId,
+        inTreeId,
+        selected.map((n) => ({ leafIndex: n.leafIndex, commitmentHex: n.commitmentHex })),
       );
 
       const changeOutputs: ProveOutputNote[] = [];
       const pendingChangeNotes: PendingMeltRecord['changeNotes'] = [];
       if (changeGrains > 0n) {
-        const counter = this.nextNoteCounter(federationId, outTreeId);
-        const derived = await deriveEcashNoteSecret(this.masterSeedHex, federationId, outTreeId, counter);
+        const counter = await this.allocateNoteCounter(federationId, outTreeId);
+        const derived = await deriveEcashNoteSecret(
+          this.masterSeedHex,
+          federationId,
+          outTreeId,
+          counter,
+        );
         const hint = await encryptRecoveryHint(derived.secretHex, changeGrains, BEARER_LOCK_HASH_HEX);
         changeOutputs.push({
           amount: changeGrains,
@@ -1362,9 +1618,9 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       let refundRecoveryHint = undefined;
       let pendingRefundNote: PendingMeltRecord['refundNote'] = undefined;
 
-      if (options?.refundMode === 'pathB') {
+      if (refundMode === 'pathB') {
         const meltAmount = payoutGrains + feeReserveGrains;
-        const rCounter = this.nextNoteCounter(federationId, outTreeId);
+        const rCounter = await this.allocateNoteCounter(federationId, outTreeId);
         const rDerived = await deriveEcashNoteSecret(
           this.masterSeedHex,
           federationId,
@@ -1388,24 +1644,51 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       }
 
       const requestId = `melt_${randomHex(16)}`;
+      const pendingRecord: PendingMeltRecord = {
+        federationId: federationId.toLowerCase(),
+        requestId,
+        quoteId: quote.quote_id,
+        address: quote.address,
+        payoutGrains,
+        feeReserveGrains,
+        feeGrains: meltFee,
+        refundMode,
+        inTreeId,
+        outTreeId,
+        inputNullifiers: selected.map((n) => n.nullifierHex),
+        state: 'PENDING',
+        changeNotes: pendingChangeNotes,
+        refundNote: pendingRefundNote,
+        createdAtUnix: Math.floor(Date.now() / 1000),
+      };
+
+      // M2: WAL persist-before-broadcast — lock notes PENDING_MELT and persist PendingMeltRecord
+      // BEFORE proving or calling POST /v1/melt/xsl!
+      const lockedNfs = new Set(pendingRecord.inputNullifiers);
+      for (const n of this.notes) {
+        if (lockedNfs.has(n.nullifierHex)) n.state = 'PENDING_MELT';
+      }
+      this.pendingMelts.set(quote.quote_id, pendingRecord);
+      await this.save();
+
       const meltReq = await prepareAndProveMelt({
         federationId,
         requestId,
         quoteId: quote.quote_id,
         inTreeId,
         outTreeId,
-        anchorRootHex: paths[0]!.anchorRootHex,
+        anchorRootHex,
         targetAddrVersion: parsedDest.version,
         targetAddrHashHex: parsedDest.addrHashHex,
         payoutGrains,
         feeReserveGrains,
-        feeGrains: swapFee,
+        feeGrains: meltFee,
         inputs: selected.map((n, idx) => ({
           amount: n.amount,
           lockHashHex: n.lockHashHex,
           secretHex: n.secretHex,
           leafIndex: n.leafIndex,
-          merkleSiblingsHex: paths[idx]!.siblingsHex,
+          merkleSiblingsHex: siblingsList[idx]!,
           lockAuth: { mode: 'bearer' },
         })),
         changeOutputs,
@@ -1415,35 +1698,23 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       });
 
       const resp = await client.submitMelt(meltReq);
-
-      const pendingRecord: PendingMeltRecord = {
-        federationId: federationId.toLowerCase(),
-        requestId,
-        quoteId: quote.quote_id,
-        address: quote.address,
-        payoutGrains,
-        feeReserveGrains,
-        feeGrains: swapFee,
-        inTreeId,
-        outTreeId,
-        inputNullifiers: selected.map((n) => n.nullifierHex),
-        state: resp.state,
-        changeNotes: pendingChangeNotes,
-        refundNote: pendingRefundNote,
-        l1Txid: resp.l1_txid ?? undefined,
-        createdAtUnix: Math.floor(Date.now() / 1000),
-      };
-
-      const lockedNfs = new Set(pendingRecord.inputNullifiers);
-      for (const n of this.notes) {
-        if (lockedNfs.has(n.nullifierHex)) {
-          n.state = 'PENDING_MELT';
-        }
+      if (resp.quote_id !== quote.quote_id || resp.request_id !== requestId) {
+        throw new AttestationError('MeltResponse quote_id/request_id mismatch');
       }
-      this.pendingMelts.set(quote.quote_id, pendingRecord);
 
+      pendingRecord.state = resp.state;
+      if (resp.l1_txid) pendingRecord.l1Txid = resp.l1_txid;
+
+      // C2: Even if immediate response says CONFIRMED/REFUNDED, cross-check via multi-guardian
+      // quorum & Merkle inclusion verification before finalizing settlement!
       if (resp.state === 'CONFIRMED' || resp.state === 'REFUNDED') {
-        await this.settlePendingMelt(pendingRecord, resp.state, resp.change_leaf_indices, resp.refund_leaf_index ?? undefined);
+        await this.verifyAndSettlePendingMelt(
+          pendingRecord,
+          resp.state,
+          resp.change_leaf_indices,
+          resp.refund_leaf_index ?? undefined,
+          /* requireQuorumCrossCheck */ rec.gatewayUrls.length > 1,
+        );
       }
 
       await this.save();
@@ -1452,21 +1723,39 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  /** Poll a melt quote and automatically finalize change/refund notes when `CONFIRMED` or `REFUNDED`. */
+  /**
+   * Poll a melt quote across `N - M + 1` guardians (C2), verify quote binding against the local
+   * `PendingMeltRecord`, and verify Merkle inclusion proofs for all change/refund leaves (C1).
+   */
   async pollMeltQuote(federationId: string, quoteId: string): Promise<MeltQuote> {
     return this.mutex.run(async () => {
-      const client = this.getClientForFederation(federationId);
-      const quote = await client.getMeltQuote(quoteId);
+      const rec = this.requireFederation(federationId);
+      const client = this.makeClient(rec.gatewayUrls);
+      const quote = await client.getMeltQuoteQuorum(quoteId, readQuorumSize(rec.info));
+
       const pending = this.pendingMelts.get(quoteId);
       if (pending) {
+        // C2: Strictly bind quote fields to the outstanding melt request!
+        if (
+          quote.quote_id !== pending.quoteId ||
+          quote.address !== pending.address ||
+          BigInt(quote.amount_grains) !== pending.payoutGrains ||
+          BigInt(quote.fee_reserve_grains) !== pending.feeReserveGrains
+        ) {
+          throw new AttestationError(
+            `MeltQuote ${quoteId} settlement fields do not match local PendingMeltRecord`,
+          );
+        }
+
         pending.state = quote.state;
         if (quote.l1_txid) pending.l1Txid = quote.l1_txid;
         if (quote.state === 'CONFIRMED' || quote.state === 'REFUNDED') {
-          await this.settlePendingMelt(
+          await this.verifyAndSettlePendingMelt(
             pending,
             quote.state,
             quote.change_leaf_indices,
             quote.refund_leaf_index ?? undefined,
+            /* requireQuorumCrossCheck */ false, // already quorum-verified above
           );
         }
         await this.save();
@@ -1497,27 +1786,105 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     throw new ScrupleError('WATCH_TIMEOUT', `Timed out waiting for melt quote ${quoteId}`);
   }
 
-  private async settlePendingMelt(
+  private async verifyAndSettlePendingMelt(
     pending: PendingMeltRecord,
     finalState: 'CONFIRMED' | 'REFUNDED',
     changeLeafIndices: number[],
-    refundLeafIndex?: number,
+    refundLeafIndex: number | undefined,
+    requireQuorumCrossCheck: boolean,
   ): Promise<void> {
+    const rec = this.requireFederation(pending.federationId);
+    const client = this.makeClient(rec.gatewayUrls);
+    const quorum = readQuorumSize(rec.info);
+
+    if (requireQuorumCrossCheck) {
+      const q = await client.getMeltQuoteQuorum(pending.quoteId, quorum);
+      if (
+        q.state !== finalState ||
+        q.quote_id !== pending.quoteId ||
+        q.address !== pending.address ||
+        BigInt(q.amount_grains) !== pending.payoutGrains ||
+        BigInt(q.fee_reserve_grains) !== pending.feeReserveGrains
+      ) {
+        throw new AttestationError(
+          `Melt settlement quorum cross-check failed for quote ${pending.quoteId}`,
+        );
+      }
+    }
+
     const lockedNfs = new Set(pending.inputNullifiers);
 
     if (finalState === 'CONFIRMED') {
+      if (changeLeafIndices.length !== pending.changeNotes.length) {
+        throw new AttestationError(
+          `CONFIRMED melt returned ${changeLeafIndices.length} change_leaf_indices, expected ${pending.changeNotes.length}`,
+        );
+      }
+      // C1: Verify Merkle inclusion proof of EVERY change leaf under an attested root BEFORE committing!
+      const verifiedChanges: Array<{ leafIndex: number; spec: PendingMeltRecord['changeNotes'][number] }> = [];
+      for (let i = 0; i < pending.changeNotes.length; i++) {
+        const c = pending.changeNotes[i]!;
+        const leafIndex = changeLeafIndices[i]!;
+        const prim = await computeNotePrimitives({
+          federationId: pending.federationId,
+          treeId: pending.outTreeId,
+          amountGrains: c.amount,
+          lockHashHex: c.lockHashHex,
+          secretHex: c.secretHex,
+        });
+        await this.verifyOutputLeafInclusions(pending.federationId, pending.outTreeId, [
+          { leafIndex, commitmentHex: prim.commitmentHex },
+        ]);
+        verifiedChanges.push({ leafIndex, spec: c });
+      }
+
       for (const n of this.notes) {
         if (lockedNfs.has(n.nullifierHex)) n.state = 'SPENT';
       }
-      for (let i = 0; i < pending.changeNotes.length; i++) {
-        const leafIndex = changeLeafIndices[i];
-        if (leafIndex === undefined) continue;
-        const c = pending.changeNotes[i]!;
-        await this.addNoteIfMissing(pending.federationId, pending.outTreeId, leafIndex, c);
+      for (const vc of verifiedChanges) {
+        await this.addNoteIfMissing(pending.federationId, pending.outTreeId, vc.leafIndex, vc.spec);
       }
     } else if (finalState === 'REFUNDED') {
-      if (pending.refundNote && refundLeafIndex !== undefined) {
-        // Path B: inputs SPENT, refund note + any change notes credited!
+      // C2: Strict Path A vs Path B enforcement — NEVER fall through from Path B to Path A!
+      if (pending.refundMode === 'pathB') {
+        if (!pending.refundNote || refundLeafIndex === undefined || refundLeafIndex === null) {
+          throw new AttestationError(
+            `Path B REFUNDED melt ${pending.quoteId} is missing refund_leaf_index; refusing unsafe fallback`,
+          );
+        }
+        if (changeLeafIndices.length !== pending.changeNotes.length) {
+          throw new AttestationError(
+            `Path B REFUNDED melt returned ${changeLeafIndices.length} change_leaf_indices, expected ${pending.changeNotes.length}`,
+          );
+        }
+
+        // C1: Verify Merkle inclusion proofs of refund leaf AND all change leaves!
+        const rPrim = await computeNotePrimitives({
+          federationId: pending.federationId,
+          treeId: pending.outTreeId,
+          amountGrains: pending.refundNote.amount,
+          lockHashHex: pending.refundNote.lockHashHex,
+          secretHex: pending.refundNote.secretHex,
+        });
+        await this.verifyOutputLeafInclusions(pending.federationId, pending.outTreeId, [
+          { leafIndex: refundLeafIndex, commitmentHex: rPrim.commitmentHex },
+        ]);
+
+        for (let i = 0; i < pending.changeNotes.length; i++) {
+          const c = pending.changeNotes[i]!;
+          const leafIndex = changeLeafIndices[i]!;
+          const cPrim = await computeNotePrimitives({
+            federationId: pending.federationId,
+            treeId: pending.outTreeId,
+            amountGrains: c.amount,
+            lockHashHex: c.lockHashHex,
+            secretHex: c.secretHex,
+          });
+          await this.verifyOutputLeafInclusions(pending.federationId, pending.outTreeId, [
+            { leafIndex, commitmentHex: cPrim.commitmentHex },
+          ]);
+        }
+
         for (const n of this.notes) {
           if (lockedNfs.has(n.nullifierHex)) n.state = 'SPENT';
         }
@@ -1528,17 +1895,27 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           pending.refundNote,
         );
         for (let i = 0; i < pending.changeNotes.length; i++) {
-          const leafIndex = changeLeafIndices[i];
-          if (leafIndex === undefined) continue;
           await this.addNoteIfMissing(
             pending.federationId,
             pending.outTreeId,
-            leafIndex,
+            changeLeafIndices[i]!,
             pending.changeNotes[i]!,
           );
         }
       } else {
-        // Path A: clean un-spend -> original notes restored to UNSPENT!
+        // Path A: verify via quorum /v1/checkstate that all input nullifiers were released to UNSPENT!
+        const nfs = [...pending.inputNullifiers];
+        while (nfs.length % CHECKSTATE_PADDING_MULTIPLE !== 0) {
+          nfs.push(randomHex(32));
+        }
+        const check = await client.checkStateQuorum(pending.inTreeId, nfs, quorum);
+        for (let i = 0; i < pending.inputNullifiers.length; i++) {
+          if (check.states[i] !== 'UNSPENT') {
+            throw new AttestationError(
+              `Path A REFUNDED melt ${pending.quoteId}: nullifier ${i} state is ${check.states[i]} (expected UNSPENT)`,
+            );
+          }
+        }
         for (const n of this.notes) {
           if (lockedNfs.has(n.nullifierHex)) n.state = 'UNSPENT';
         }
@@ -1588,26 +1965,51 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  // ---- Post-Quantum BLAKE3 + SQIsign HTLCs ----
+  // ---- Post-Quantum BLAKE3 + SQIsign HTLCs (M4 Hardened) ----
 
+  /** Create an HTLC invoice and atomically persist the secret preimage keyed by `htlcDigestHex` (M4). */
   async createHtlcInvoice(
     federationId: string,
     amountGrains: bigint,
   ): Promise<{ invoice: HtlcInvoice; preimageHex: string }> {
-    const preimageHex = randomHex(32);
-    const htlcDigestHex = await computeHtlcDigest(preimageHex);
-    const receiverPkHex = await this.getLockPubkeyHex();
-    return {
-      invoice: {
+    return this.mutex.run(async () => {
+      if (amountGrains <= 0n || amountGrains >= MAX_NOTE_AMOUNT_EXCLUSIVE) {
+        throw new ScrupleError('INVALID_AMOUNT', 'HTLC invoice amount must be in 1..2^62-1 grains');
+      }
+      this.requireFederation(federationId);
+      const preimageHex = randomHex(32);
+      const htlcDigestHex = await computeHtlcDigest(preimageHex);
+      const receiverPkHex = await this.getLockPubkeyHex();
+
+      this.htlcSecrets.set(htlcDigestHex.toLowerCase(), {
         federationId: federationId.toLowerCase(),
+        htlcDigestHex: htlcDigestHex.toLowerCase(),
+        preimageHex,
         amountGrains,
-        htlcDigestHex,
-        receiverPkHex,
-      },
-      preimageHex,
-    };
+        createdAtUnix: Math.floor(Date.now() / 1000),
+      });
+      await this.save();
+
+      return {
+        invoice: {
+          federationId: federationId.toLowerCase(),
+          amountGrains,
+          htlcDigestHex,
+          receiverPkHex,
+        },
+        preimageHex,
+      };
+    });
   }
 
+  /** Retrieve a previously persisted HTLC preimage by its `htlcDigestHex`. */
+  getHtlcPreimage(htlcDigestHex: string): string | null {
+    return this.htlcSecrets.get(htlcDigestHex.toLowerCase())?.preimageHex ?? null;
+  }
+
+  /**
+   * Create an HTLC-locked note using a strictly ML-DSA-65 root-attested `epoch_timestamp` (M4).
+   */
   async createHtlcNote(
     federationId: string,
     amountGrains: bigint,
@@ -1616,10 +2018,29 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     locktimeSecsFromNow: bigint,
     options?: { memo?: string },
   ): Promise<{ send: SendEcashResult; locktime: bigint; lockHashHex: string }> {
+    if (amountGrains <= 0n || amountGrains >= MAX_NOTE_AMOUNT_EXCLUSIVE) {
+      throw new ScrupleError('INVALID_AMOUNT', 'HTLC note amount must be in 1..2^62-1 grains');
+    }
+    if (locktimeSecsFromNow <= 0n) {
+      throw new ScrupleError('INVALID_LOCKTIME', 'HTLC locktimeSecsFromNow must be > 0');
+    }
+
+    // M4: Refresh root-attested epoch timestamp before computing absolute locktime!
+    await this.syncFederation(federationId);
     const rec = this.requireFederation(federationId);
-    const userKp = await this.getUserLockKeypair();
-    const baseTs = BigInt(rec.attestedEpochTimestamp || Math.floor(Date.now() / 1000));
+    if (rec.attestedEpochTimestamp <= 0) {
+      throw new AttestationError(
+        `Federation ${federationId} has no ML-DSA-65 root-attested epoch_timestamp`,
+      );
+    }
+
+    const baseTs = BigInt(rec.attestedEpochTimestamp);
     const locktime = baseTs + locktimeSecsFromNow;
+    if (locktime > 0xffff_ffff_ffff_ffffn || locktime <= baseTs) {
+      throw new ScrupleError('INVALID_LOCKTIME', 'HTLC locktime u64 overflow');
+    }
+
+    const userKp = await this.getUserLockKeypair();
     const lock: LockDescriptor = {
       kind: 'htlc',
       htlcDigestHex,
@@ -1636,6 +2057,69 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return { send, locktime, lockHashHex: encoded.lockHashHex };
   }
 
+  /**
+   * Verify an incoming HTLC token's lock terms, ML-DSA-65 attested locktime safety margin (M4),
+   * Merkle inclusion proof, and quorum `UNSPENT` state before forwarding a cross-federation leg.
+   */
+  async verifyIncomingHtlc(
+    tokenStr: string,
+    params: {
+      expectedFederationId: string;
+      expectedHtlcDigestHex: string;
+      minAmountGrains: bigint;
+      outgoingLocktimeSecs: bigint;
+      minMarginSecs?: bigint;
+    },
+  ): Promise<DecodedToken> {
+    const decoded = await decodeEcashToken(tokenStr);
+    const fedId = decoded.federationId.toLowerCase();
+    if (fedId !== params.expectedFederationId.toLowerCase() || decoded.notes.length !== 1) {
+      throw new ScrupleError('INVALID_HTLC', 'HTLC token federation or note count mismatch');
+    }
+    const note = decoded.notes[0]!;
+    if (note.amount < params.minAmountGrains) {
+      throw new ScrupleError('INVALID_HTLC', 'HTLC note amount below expected minimum');
+    }
+    const myPk = await this.getLockPubkeyHex();
+    if (
+      !note.lock ||
+      note.lock.kind !== 'htlc' ||
+      note.lock.htlcDigestHex.toLowerCase() !== params.expectedHtlcDigestHex.toLowerCase() ||
+      note.lock.receiverPkHex.toLowerCase() !== myPk.toLowerCase()
+    ) {
+      throw new ScrupleError('INVALID_HTLC', 'HTLC lock descriptor does not match expected terms');
+    }
+
+    await this.syncFederation(fedId);
+    const rec = this.requireFederation(fedId);
+    verifyHtlcLocktimeMargin(
+      note.lock.locktime,
+      BigInt(rec.attestedEpochTimestamp),
+      params.outgoingLocktimeSecs,
+      params.minMarginSecs ?? MIN_HTLC_LOCKTIME_MARGIN_SECS,
+    );
+
+    const prim = await computeNotePrimitives({
+      federationId: fedId,
+      treeId: note.treeId,
+      amountGrains: note.amount,
+      lockHashHex: note.lockHashHex,
+      secretHex: note.secretHex,
+    });
+    await this.verifyOutputLeafInclusions(fedId, note.treeId, [
+      { leafIndex: note.leafIndex, commitmentHex: prim.commitmentHex },
+    ]);
+
+    const client = this.makeClient(rec.gatewayUrls);
+    const nfs = [prim.nullifierHex];
+    while (nfs.length % CHECKSTATE_PADDING_MULTIPLE !== 0) nfs.push(randomHex(32));
+    const check = await client.checkStateQuorum(note.treeId, nfs, readQuorumSize(rec.info));
+    if (check.states[0] !== 'UNSPENT') {
+      throw new ScrupleError('INVALID_HTLC', `Incoming HTLC note state is ${check.states[0]}`);
+    }
+    return decoded;
+  }
+
   async claimHtlc(tokenStr: string, preimageHex: string): Promise<ReceiveEcashResult> {
     return this.receive(tokenStr, { htlcPreimageHex: preimageHex });
   }
@@ -1644,12 +2128,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return this.receive(tokenStr, { refund: true });
   }
 
-  // ---- Deterministic BIP-39 Seed Restore, Crash Recovery & Tree Migration ----
+  // ---- Quorum Seed Restore, Crash Recovery & Tree Migration (C1, H1, M7) ----
 
   /**
-   * Privacy-preserving BIP-39 deterministic seed recovery (`POST /v1/restore` + `/v1/checkstate`).
-   * Pads batches to SIP-0002 §8.5 multiples (64 for restore, 32 for checkstate) and advances
-   * monotonic counters past the highest recovered index + `RESTORE_SAFETY_MARGIN (16)`.
+   * Privacy-preserving BIP-39 deterministic seed recovery (`POST /v1/restore` + quorum `/v1/checkstate`
+   * + MANDATORY Merkle inclusion verification against ML-DSA-65 attested roots) (C1, H1, M7).
    */
   async restoreFromSeed(
     federationId: string,
@@ -1658,6 +2141,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return this.mutex.run(async () => {
       const rec = this.requireFederation(federationId);
       const client = this.makeClient(rec.gatewayUrls);
+      const quorum = readQuorumSize(rec.info);
       const fedId = federationId.toLowerCase();
       const gapLimit = options?.gapLimit ?? DEFAULT_RESTORE_GAP_LIMIT;
 
@@ -1676,20 +2160,21 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
 
         while (consecutiveEmpty < gapLimit) {
           const batchSize = Math.min(gapLimit - consecutiveEmpty, RESTORE_PADDING_MULTIPLE);
-          const derivedBatch: Array<{ counter: number; secretHex: string; hintTagHex: string }> = [];
+          const derivedBatch: Array<{ counter: number; secretHex: string; hintTagHex: string }> =
+            [];
           for (let i = 0; i < batchSize; i++) {
             const d = await deriveEcashNoteSecret(this.masterSeedHex, fedId, treeId, counter);
             derivedBatch.push({ counter, secretHex: d.secretHex, hintTagHex: d.hintTagHex });
             counter++;
           }
 
-          // Pad hint tags to multiple of 64 with random unlinkable dummy tags per SIP-0002 §8.5.
           const tags = derivedBatch.map((d) => d.hintTagHex);
           while (tags.length % RESTORE_PADDING_MULTIPLE !== 0) {
             tags.push(randomHex(16));
           }
 
-          const resp = await client.restoreHints(tags);
+          // H1 / M7: Query multiple guardians for recovery hints!
+          const resp = await client.restoreHintsMultiGuardian(tags, quorum);
           const byTag = new Map(derivedBatch.map((d) => [d.hintTagHex.toLowerCase(), d]));
           const matchedCandidates: Array<{
             counter: number;
@@ -1737,18 +2222,24 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           }
           consecutiveEmpty = 0;
 
-          // Privacy-padded /v1/checkstate to filter out already-spent notes.
+          // H1 / M7: Multi-guardian quorum `/v1/checkstate`!
           const nfs = matchedCandidates.map((c) => c.nullifierHex);
           while (nfs.length % CHECKSTATE_PADDING_MULTIPLE !== 0) {
             nfs.push(randomHex(32));
           }
-          const check = await client.checkState(treeId, nfs);
+          const check = await client.checkStateQuorum(treeId, nfs, quorum);
 
           for (let i = 0; i < matchedCandidates.length; i++) {
-            const st = check.states[i];
-            if (st !== 'UNSPENT') continue;
+            if (check.states[i] !== 'UNSPENT') continue;
             const c = matchedCandidates[i]!;
             if (this.notes.some((n) => n.nullifierHex === c.nullifierHex)) continue;
+
+            // C1 / M7: Cryptographically verify Merkle inclusion of EVERY restored leaf
+            // against an ML-DSA-65 quorum-attested root! Reject forged hints!
+            await this.verifyOutputLeafInclusions(fedId, treeId, [
+              { leafIndex: c.leafIndex, commitmentHex: c.commitmentHex },
+            ]);
+
             const note: EcashNote = {
               federationId: fedId,
               treeId,
@@ -1768,7 +2259,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           }
         }
 
-        // Advance monotonic counter past highest discovered index + safety margin (never rewind!).
         const key = `${fedId}:${treeId}`;
         const minSafeNext = maxFoundCounter >= 0 ? maxFoundCounter + 1 + RESTORE_SAFETY_MARGIN : 0;
         const existing = this.noteCounters.get(key) ?? 0;
@@ -1782,8 +2272,10 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  /** Reconcile all pending melts and check spent states for local notes. */
-  async recoverPending(federationId?: string): Promise<{ settledMelts: number; reconciledNotes: number }> {
+  /** Reconcile pending melts & verify note nullifier states via multi-guardian quorum (H1). */
+  async recoverPending(
+    federationId?: string,
+  ): Promise<{ settledMelts: number; reconciledNotes: number }> {
     let settledMelts = 0;
     const meltQuotes = [...this.pendingMelts.values()].filter(
       (m) => !federationId || m.federationId.toLowerCase() === federationId.toLowerCase(),
@@ -1797,7 +2289,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     await this.mutex.run(async () => {
       const byFedTree = new Map<string, EcashNote[]>();
       for (const n of this.notes) {
-        if (n.state !== 'UNSPENT') continue;
+        if (n.state !== 'UNSPENT' && n.state !== 'PENDING_SEND') continue;
         if (federationId && n.federationId.toLowerCase() !== federationId.toLowerCase()) continue;
         const key = `${n.federationId}:${n.treeId}`;
         const arr = byFedTree.get(key) ?? [];
@@ -1808,15 +2300,19 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       for (const [key, group] of byFedTree.entries()) {
         const [fedId, treeIdStr] = key.split(':');
         const treeId = Number(treeIdStr);
+        const rec = this.requireFederation(fedId!);
         const client = this.getClientForFederation(fedId!);
         const nfs = group.map((n) => n.nullifierHex);
         while (nfs.length % CHECKSTATE_PADDING_MULTIPLE !== 0) {
           nfs.push(randomHex(32));
         }
-        const check = await client.checkState(treeId, nfs);
+        const check = await client.checkStateQuorum(treeId, nfs, readQuorumSize(rec.info));
         for (let i = 0; i < group.length; i++) {
           if (check.states[i] === 'SPENT') {
             group[i]!.state = 'SPENT';
+            reconciledNotes++;
+          } else if (check.states[i] === 'UNSPENT' && group[i]!.state === 'PENDING_SEND') {
+            group[i]!.state = 'UNSPENT';
             reconciledNotes++;
           }
         }
@@ -1827,7 +2323,6 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     return { settledMelts, reconciledNotes };
   }
 
-  /** Migrate any notes sitting in retired Merkle trees to the federation's active tree. */
   async migrateRetiredTrees(federationId: string): Promise<EcashNote[]> {
     const rec = this.requireFederation(federationId);
     const activeTreeId = rec.info.trees.active_tree_id;
@@ -1838,7 +2333,8 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
             (n) =>
               n.federationId.toLowerCase() === federationId.toLowerCase() &&
               n.state === 'UNSPENT' &&
-              n.treeId !== activeTreeId,
+              n.treeId !== activeTreeId &&
+              n.lockHashHex.toLowerCase() === BEARER_LOCK_HASH_HEX,
           )
           .map((n) => n.treeId),
       ),
@@ -1877,6 +2373,10 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         refundNote: m.refundNote
           ? { ...m.refundNote, amount: m.refundNote.amount.toString() }
           : undefined,
+      })),
+      htlcSecrets: [...this.htlcSecrets.values()].map((h) => ({
+        ...h,
+        amountGrains: h.amountGrains.toString(),
       })),
     };
     await this.storage.set(this.storageKey, JSON.stringify(state));

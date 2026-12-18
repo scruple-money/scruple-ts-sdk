@@ -279,20 +279,27 @@ pub fn parse_address_js(
     let is_bech32m = !trimmed.contains(':');
     let (net_opt, version, hash) = if is_bech32m {
         let (net, ver, h) = parse_address_with_network(trimmed).map_err(js_err)?;
+        let actual_net = net
+            .ok_or_else(|| js_err("Bech32m address did not resolve to a valid Scruple network"))?;
         if let Some(exp) = expected_network.as_deref() {
             let exp_net = parse_network(exp).map_err(js_err)?;
-            if let Some(n) = net {
-                if n != exp_net {
-                    return Err(js_err(format!(
-                        "address network {} does not match expected {}",
-                        network_str(n),
-                        network_str(exp_net)
-                    )));
-                }
+            if actual_net != exp_net {
+                return Err(js_err(format!(
+                    "address network {} does not match expected {}",
+                    network_str(actual_net),
+                    network_str(exp_net)
+                )));
             }
         }
-        (net, ver, h)
+        (Some(actual_net), ver, h)
     } else {
+        // H5: Never allow unchecksummed, network-agnostic legacy `xsl1:` / `xsl2:` addresses
+        // when the caller requested network validation via `expected_network`!
+        if let Some(exp) = expected_network.as_deref() {
+            return Err(js_err(format!(
+                "legacy unchecksummed address is not accepted when expectedNetwork ({exp}) is required; use a Bech32m address or parseLegacyAddress() explicitly"
+            )));
+        }
         let (ver, h) = parse_address(trimmed).map_err(js_err)?;
         (None, ver, h)
     };
@@ -302,6 +309,25 @@ pub fn parse_address_js(
         addr_hash_hex: hex::encode(hash),
         network: net_opt.map(|n| network_str(n).to_string()),
         is_bech32m,
+        legacy_address: format_address(version, &hash),
+    })
+    .map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn parse_legacy_address_js(address: &str) -> Result<String, JsValue> {
+    let trimmed = address.trim();
+    if !trimmed.contains(':') {
+        return Err(js_err(
+            "expected legacy address format xsl1:<64-hex> or xsl2:<64-hex>",
+        ));
+    }
+    let (version, hash) = parse_address(trimmed).map_err(js_err)?;
+    serde_json::to_string(&ParsedAddressDto {
+        version,
+        addr_hash_hex: hex::encode(hash),
+        network: None,
+        is_bech32m: false,
         legacy_address: format_address(version, &hash),
     })
     .map_err(js_err)
@@ -612,10 +638,10 @@ struct SpentUtxoVerifyDto {
 #[wasm_bindgen]
 pub fn verify_tx_signatures(tx_hex: &str, spent_utxos_json: &str) -> Result<bool, JsValue> {
     let raw = hex::decode(tx_hex.trim()).map_err(|e| js_err(format!("invalid tx_hex: {e}")))?;
-    let tx = Transaction::from_bytes(&raw).map_err(js_err)?;
-    if tx.is_coinbase() {
-        return Ok(true);
-    }
+    let tx = match Transaction::from_bytes(&raw) {
+        Ok(t) => t,
+        Err(_) => return Ok(false),
+    };
     let dtos: Vec<SpentUtxoVerifyDto> = serde_json::from_str(spent_utxos_json).map_err(js_err)?;
     let mut utxos = Vec::with_capacity(dtos.len());
     for d in dtos {
@@ -630,13 +656,9 @@ pub fn verify_tx_signatures(tx_hex: &str, spent_utxos_json: &str) -> Result<bool
             is_coinbase: d.is_coinbase,
         });
     }
-    let sighash = tx.sighash(&utxos).map_err(js_err)?;
-    for a in &tx.auth {
-        if a.verify(&sighash).is_err() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    // C3: Full consensus-equivalent validation (1:1 auth-to-spent-UTXO match, canonical ordering,
+    // non-empty auth for non-coinbase, multisig structure/curve validation, and SQIsign verification).
+    Ok(tx.verify_consensus_signatures(&utxos).is_ok())
 }
 
 #[derive(Serialize)]
@@ -666,16 +688,32 @@ pub fn decode_tx_bump(bump_hex: &str) -> Result<String, JsValue> {
 // ================================================================================================
 
 #[wasm_bindgen]
-pub fn encrypt_wallet_envelope_js(wallet_json: &str, passphrase: &str) -> Result<String, JsValue> {
-    l1_envelope::encrypt_wallet_envelope(wallet_json, passphrase).map_err(js_err)
+pub fn encrypt_wallet_envelope_js(
+    wallet_json: &str,
+    passphrase: &str,
+    storage_context: Option<String>,
+) -> Result<String, JsValue> {
+    l1_envelope::encrypt_wallet_envelope(wallet_json, passphrase, storage_context.as_deref())
+        .map_err(js_err)
 }
 
 #[wasm_bindgen]
-pub fn decrypt_wallet_envelope_js(
+pub fn decrypt_encrypted_wallet_envelope_js(
     envelope_json: &str,
     passphrase: &str,
+    expected_storage_context: Option<String>,
 ) -> Result<String, JsValue> {
-    l1_envelope::decrypt_wallet_envelope(envelope_json, passphrase).map_err(js_err)
+    l1_envelope::decrypt_encrypted_wallet_envelope(
+        envelope_json,
+        passphrase,
+        expected_storage_context.as_deref(),
+    )
+    .map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn parse_plaintext_wallet_envelope_js(envelope_json: &str) -> Result<String, JsValue> {
+    l1_envelope::parse_plaintext_wallet_envelope(envelope_json).map_err(js_err)
 }
 
 // ================================================================================================
@@ -792,64 +830,131 @@ pub fn ecash_verify_mint_quote(info_json: &str, quote_json: &str) -> Result<(), 
 }
 
 #[wasm_bindgen]
-pub fn ecash_verify_merkle_root(info_json: &str, root_json: &str) -> Result<(), JsValue> {
+pub fn ecash_verify_merkle_root(
+    info_json: &str,
+    root_json: &str,
+    min_epoch_id: Option<String>,
+    min_epoch_timestamp: Option<String>,
+) -> Result<(), JsValue> {
     let info: FederationInfo = serde_json::from_str(info_json).map_err(js_err)?;
     let root: MerkleRootResponse = serde_json::from_str(root_json).map_err(js_err)?;
-    ecash_attest::verify_merkle_root_response(&info, &root).map_err(js_err)
+    let min_eid = match min_epoch_id.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(parse_u64_str(s, "min_epoch_id").map_err(js_err)?),
+        _ => None,
+    };
+    let min_ets = match min_epoch_timestamp.as_deref() {
+        Some(s) if !s.trim().is_empty() => {
+            Some(parse_u64_str(s, "min_epoch_timestamp").map_err(js_err)?)
+        }
+        _ => None,
+    };
+    ecash_attest::verify_merkle_root_response(&info, &root, min_eid, min_ets).map_err(js_err)
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ecash_verify_mint_response(
     info_json: &str,
     resp_json: &str,
     expected_leaf_count: usize,
+    expected_quote_id: Option<String>,
+    expected_tree_id: Option<u32>,
+    min_epoch_id: Option<String>,
+    min_epoch_timestamp: Option<String>,
 ) -> Result<(), JsValue> {
     let info: FederationInfo = serde_json::from_str(info_json).map_err(js_err)?;
     let resp: MintResponse = serde_json::from_str(resp_json).map_err(js_err)?;
-    ecash_attest::verify_mint_response(&info, &resp, expected_leaf_count).map_err(js_err)
+    let min_eid = match min_epoch_id.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(parse_u64_str(s, "min_epoch_id").map_err(js_err)?),
+        _ => None,
+    };
+    let min_ets = match min_epoch_timestamp.as_deref() {
+        Some(s) if !s.trim().is_empty() => {
+            Some(parse_u64_str(s, "min_epoch_timestamp").map_err(js_err)?)
+        }
+        _ => None,
+    };
+    ecash_attest::verify_mint_response(
+        &info,
+        &resp,
+        expected_leaf_count,
+        expected_quote_id.as_deref(),
+        expected_tree_id,
+        min_eid,
+        min_ets,
+    )
+    .map_err(js_err)
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ecash_verify_swap_response(
     info_json: &str,
     resp_json: &str,
     expected_leaf_count: usize,
     expected_request_id: &str,
     expected_out_tree_id: u32,
+    min_epoch_id: Option<String>,
+    min_epoch_timestamp: Option<String>,
 ) -> Result<(), JsValue> {
     let info: FederationInfo = serde_json::from_str(info_json).map_err(js_err)?;
     let resp: SwapResponse = serde_json::from_str(resp_json).map_err(js_err)?;
+    let min_eid = match min_epoch_id.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(parse_u64_str(s, "min_epoch_id").map_err(js_err)?),
+        _ => None,
+    };
+    let min_ets = match min_epoch_timestamp.as_deref() {
+        Some(s) if !s.trim().is_empty() => {
+            Some(parse_u64_str(s, "min_epoch_timestamp").map_err(js_err)?)
+        }
+        _ => None,
+    };
     ecash_attest::verify_swap_response(
         &info,
         &resp,
         expected_leaf_count,
         expected_request_id,
         expected_out_tree_id,
+        min_eid,
+        min_ets,
     )
     .map_err(js_err)
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ecash_verify_and_extract_subtree_path(
     info_json: &str,
     subtree_json: &str,
-    attested_root_json: Option<String>,
+    attested_root_json: &str,
     leaf_index: u32,
     expected_cm_hex: &str,
+    min_epoch_id: Option<String>,
+    min_epoch_timestamp: Option<String>,
 ) -> Result<String, JsValue> {
     let info: FederationInfo = serde_json::from_str(info_json).map_err(js_err)?;
     let subtree: MerkleSubtreeResponse = serde_json::from_str(subtree_json).map_err(js_err)?;
-    let attested_root: Option<MerkleRootResponse> = match attested_root_json {
-        Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(&s).map_err(js_err)?),
+    let attested_root: MerkleRootResponse =
+        serde_json::from_str(attested_root_json).map_err(js_err)?;
+    let expected_cm = decode_hex_fixed::<32>(expected_cm_hex, "expected_cm").map_err(js_err)?;
+    let min_eid = match min_epoch_id.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(parse_u64_str(s, "min_epoch_id").map_err(js_err)?),
         _ => None,
     };
-    let expected_cm = decode_hex_fixed::<32>(expected_cm_hex, "expected_cm").map_err(js_err)?;
+    let min_ets = match min_epoch_timestamp.as_deref() {
+        Some(s) if !s.trim().is_empty() => {
+            Some(parse_u64_str(s, "min_epoch_timestamp").map_err(js_err)?)
+        }
+        _ => None,
+    };
     let path = ecash_attest::verify_and_extract_subtree_path(
         &info,
         &subtree,
-        attested_root.as_ref(),
+        &attested_root,
         leaf_index,
         &expected_cm,
+        min_eid,
+        min_ets,
     )
     .map_err(js_err)?;
     let siblings_hex: Vec<String> = path.siblings.iter().map(hex::encode).collect();
@@ -1343,7 +1448,7 @@ fn build_witness_and_lock_auths(
     let mut nullifiers = Vec::with_capacity(inputs_dto.len());
     let mut in_lock_hashes = Vec::with_capacity(inputs_dto.len());
     let mut input_witnesses = Vec::with_capacity(inputs_dto.len());
-    let mut lock_specs: Vec<(usize, InputLockAuthSpec)> = Vec::new();
+    let mut lock_specs: Vec<(usize, Hash32, InputLockAuthSpec)> = Vec::new();
 
     for (idx, inp) in inputs_dto.into_iter().enumerate() {
         let amount = parse_u64_str(&inp.amount, "input.amount")?;
@@ -1369,7 +1474,12 @@ fn build_witness_and_lock_auths(
             merkle_path: sibs_arr,
         });
         if let Some(auth_spec) = inp.lock_auth {
-            lock_specs.push((idx, auth_spec));
+            lock_specs.push((idx, lock_hash, auth_spec));
+        } else if lock_hash != BEARER_LOCK_HASH {
+            return Err(format!(
+                "input {idx} has non-bearer lock_hash {} but no lock_auth was supplied",
+                hex::encode(lock_hash)
+            ));
         }
     }
 
@@ -1405,10 +1515,19 @@ fn build_witness_and_lock_auths(
     )
     .map_err(|e| e.to_string())?;
 
+    // M5: Strictly validate lock_hash match, descriptor kind/mode consistency, HTLC preimage
+    // digest, and signer key ownership BEFORE emitting any lock authorization!
     let mut lock_witnesses = Vec::new();
-    for (input_index, spec) in lock_specs {
+    for (input_index, expected_lock_hash, spec) in lock_specs {
         match spec {
-            InputLockAuthSpec::Bearer => {}
+            InputLockAuthSpec::Bearer => {
+                if expected_lock_hash != BEARER_LOCK_HASH {
+                    return Err(format!(
+                        "input {input_index} specified bearer auth for non-bearer lock_hash {}",
+                        hex::encode(expected_lock_hash)
+                    ));
+                }
+            }
             InputLockAuthSpec::P2pkClaim {
                 lock_desc_hex,
                 signer_secret_key_hex,
@@ -1417,8 +1536,21 @@ fn build_witness_and_lock_auths(
                     &hex::decode(lock_desc_hex.trim()).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
+                if descriptor.lock_hash() != expected_lock_hash {
+                    return Err(format!(
+                        "input {input_index} lock descriptor hash does not match input lock_hash"
+                    ));
+                }
+                let LockDescriptor::P2pk(ref p2pk) = descriptor else {
+                    return Err(format!(
+                        "input {input_index} P2pkClaim mode requires a P2PK lock descriptor"
+                    ));
+                };
                 let sk = hex::decode(signer_secret_key_hex.trim()).map_err(|e| e.to_string())?;
                 let sig = sign_message(&sk, &spend_digest).map_err(|e| e.to_string())?;
+                verify_signature(&p2pk.receiver_pk, &spend_digest, &sig).map_err(|_| {
+                    format!("input {input_index} signer secret key does not match P2PK receiver_pk")
+                })?;
                 lock_witnesses.push(LockAuthorization {
                     input_index,
                     descriptor,
@@ -1433,8 +1565,21 @@ fn build_witness_and_lock_auths(
                     &hex::decode(lock_desc_hex.trim()).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
+                if descriptor.lock_hash() != expected_lock_hash {
+                    return Err(format!(
+                        "input {input_index} lock descriptor hash does not match input lock_hash"
+                    ));
+                }
+                let LockDescriptor::P2pk(ref p2pk) = descriptor else {
+                    return Err(format!(
+                        "input {input_index} P2pkRefund mode requires a P2PK lock descriptor"
+                    ));
+                };
                 let sk = hex::decode(signer_secret_key_hex.trim()).map_err(|e| e.to_string())?;
                 let sig = sign_message(&sk, &spend_digest).map_err(|e| e.to_string())?;
+                verify_signature(&p2pk.refund_pk, &spend_digest, &sig).map_err(|_| {
+                    format!("input {input_index} signer secret key does not match P2PK refund_pk")
+                })?;
                 lock_witnesses.push(LockAuthorization {
                     input_index,
                     descriptor,
@@ -1450,9 +1595,27 @@ fn build_witness_and_lock_auths(
                     &hex::decode(lock_desc_hex.trim()).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
+                if descriptor.lock_hash() != expected_lock_hash {
+                    return Err(format!(
+                        "input {input_index} lock descriptor hash does not match input lock_hash"
+                    ));
+                }
+                let LockDescriptor::Htlc(ref htlc) = descriptor else {
+                    return Err(format!(
+                        "input {input_index} HtlcClaim mode requires an HTLC lock descriptor"
+                    ));
+                };
                 let preimage = decode_hex_fixed::<32>(&preimage_hex, "preimage")?;
+                if compute_htlc_digest(&preimage) != htlc.htlc_digest {
+                    return Err(format!(
+                        "input {input_index} HTLC preimage does not match descriptor htlc_digest"
+                    ));
+                }
                 let sk = hex::decode(signer_secret_key_hex.trim()).map_err(|e| e.to_string())?;
                 let sig = sign_message(&sk, &spend_digest).map_err(|e| e.to_string())?;
+                verify_signature(&htlc.receiver_pk, &spend_digest, &sig).map_err(|_| {
+                    format!("input {input_index} signer secret key does not match HTLC receiver_pk")
+                })?;
                 lock_witnesses.push(LockAuthorization {
                     input_index,
                     descriptor,
@@ -1467,8 +1630,21 @@ fn build_witness_and_lock_auths(
                     &hex::decode(lock_desc_hex.trim()).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
+                if descriptor.lock_hash() != expected_lock_hash {
+                    return Err(format!(
+                        "input {input_index} lock descriptor hash does not match input lock_hash"
+                    ));
+                }
+                let LockDescriptor::Htlc(ref htlc) = descriptor else {
+                    return Err(format!(
+                        "input {input_index} HtlcRefund mode requires an HTLC lock descriptor"
+                    ));
+                };
                 let sk = hex::decode(signer_secret_key_hex.trim()).map_err(|e| e.to_string())?;
                 let sig = sign_message(&sk, &spend_digest).map_err(|e| e.to_string())?;
+                verify_signature(&htlc.refund_pk, &spend_digest, &sig).map_err(|_| {
+                    format!("input {input_index} signer secret key does not match HTLC refund_pk")
+                })?;
                 lock_witnesses.push(LockAuthorization {
                     input_index,
                     descriptor,

@@ -1,4 +1,5 @@
 export {
+  DEFAULT_MAX_ONCHAIN_FEE_RATE,
   OnChainWallet,
   type OnChainWalletEvents,
   type OnChainWalletOptions,

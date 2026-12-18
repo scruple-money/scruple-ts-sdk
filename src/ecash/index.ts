@@ -1,4 +1,8 @@
-export { ScrupleMintClient, type MintClientOptions } from './mint-client.js';
+export {
+  MAX_MINT_RESPONSE_BYTES,
+  ScrupleMintClient,
+  type MintClientOptions,
+} from './mint-client.js';
 export {
   BEARER_LOCK_HASH_HEX,
   CHECKSTATE_PADDING_MULTIPLE,

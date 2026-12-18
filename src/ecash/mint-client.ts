@@ -1,10 +1,14 @@
 /**
  * HTTP REST client for SIP-0002 v1.1 Scruple Federated eCash Mint gateways.
  *
- * Supports multi-guardian URL failover, structured `MintApiError` parsing, and every
- * public endpoint specified in `scruple-mint-api/src/router.rs`.
+ * Security-hardened per audit findings H1, C2, L1, L3:
+ * - Multi-guardian quorum queries (`queryGuardians`, `queryQuorum`) in addition to failover
+ * - Streaming response byte-size cap (`MAX_MINT_RESPONSE_BYTES = 1,048,576` B)
+ * - Exact `bigint`-safe JSON serialization for `u64` grain amounts (no `Number` precision loss above 2^53)
+ * - Automatic single retry on stale keep-alive socket reset after CPU-heavy WASM STARK proving
  */
 
+import { readResponseTextWithLimit } from '../providers/http-limit.js';
 import type {
   CheckStateResponse,
   FederationInfo,
@@ -22,32 +26,51 @@ import type {
   SwapRequest,
   SwapResponse,
 } from '../types/ecash.js';
-import { MintApiError, NetworkError } from '../types/errors.js';
+import { AttestationError, MintApiError, NetworkError } from '../types/errors.js';
+
+export const MAX_MINT_RESPONSE_BYTES = 1_048_576; // 1 MiB (1,024-leaf subtree JSON is ~100 KiB)
+const MAX_NOTE_AMOUNT_EXCLUSIVE = 1n << 62n;
 
 export interface MintClientOptions {
-  /** One or more guardian gateway URLs (tried in order on transport / 5xx failover). */
+  /** One or more guardian gateway URLs. */
   urls: string[];
   /** Per-request timeout in milliseconds (default: 20,000). */
   timeoutMs?: number;
+  /** Maximum accepted HTTP response body size in bytes (default: 1 MiB). */
+  maxResponseBytes?: number;
   /** Custom `fetch` implementation (defaults to `globalThis.fetch`). */
   fetch?: typeof globalThis.fetch;
   /** Extra headers to include on every request. */
   headers?: Record<string, string>;
 }
 
+/** Validate a positive SIP-0002 note/quote amount (`1 <= grains < 2^62`) and return decimal digits. */
+function validatePositiveU62Decimal(amountGrains: bigint, label: string): string {
+  if (amountGrains <= 0n || amountGrains >= MAX_NOTE_AMOUNT_EXCLUSIVE) {
+    throw new NetworkError(
+      `${label} (${amountGrains}) out of valid SIP-0002 range 1..2^62-1`,
+    );
+  }
+  return amountGrains.toString(10);
+}
+
 export class ScrupleMintClient {
   private readonly urls: string[];
   private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly extraHeaders: Record<string, string>;
 
   constructor(options: MintClientOptions) {
-    const cleaned = [...new Set(options.urls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean))];
+    const cleaned = [
+      ...new Set(options.urls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean)),
+    ];
     if (cleaned.length === 0) {
       throw new NetworkError('ScrupleMintClient requires at least one gateway URL');
     }
     this.urls = cleaned;
     this.timeoutMs = options.timeoutMs ?? 20_000;
+    this.maxResponseBytes = options.maxResponseBytes ?? MAX_MINT_RESPONSE_BYTES;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.extraHeaders = options.headers ?? {};
   }
@@ -56,80 +79,175 @@ export class ScrupleMintClient {
     return [...this.urls];
   }
 
-  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  private async requestUrl<T>(
+    baseUrl: string,
+    method: 'GET' | 'POST',
+    path: string,
+    rawBody?: string,
+  ): Promise<T> {
     let lastError: unknown;
+    // Allow 1 immediate retry on stale keep-alive socket resets (e.g. after CPU-heavy STARK proving).
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const resp = await this.fetchImpl(`${baseUrl}${path}`, {
+          method,
+          headers: {
+            Accept: 'application/json',
+            ...(rawBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
+            ...this.extraHeaders,
+          },
+          body: rawBody,
+          signal: controller.signal,
+        });
 
-    for (const baseUrl of this.urls) {
-      // Allow 1 immediate retry per gateway on stale keep-alive socket resets (e.g. after CPU-heavy STARK proving).
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-        try {
-          const resp = await this.fetchImpl(`${baseUrl}${path}`, {
-            method,
-            headers: {
-              Accept: 'application/json',
-              ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-              ...this.extraHeaders,
-            },
-            body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: controller.signal,
-          });
-
-          const text = await resp.text();
-          if (resp.ok) {
-            return JSON.parse(text) as T;
-          }
-
-          // Parse SIP-0002 structured error envelope `{ "code": u32, "detail": string }`.
-          let parsedErr: { code?: number; detail?: string } | null = null;
-          try {
-            parsedErr = JSON.parse(text) as { code?: number; detail?: string };
-          } catch {
-            // non-JSON error
-          }
-
-          const apiError =
-            parsedErr && typeof parsedErr.code === 'number'
-              ? new MintApiError(resp.status, parsedErr.code, parsedErr.detail ?? text)
-              : new NetworkError(`Mint HTTP ${resp.status} on ${method} ${path}: ${text}`, {
-                  status: resp.status,
-                });
-
-          // Only fail over to another guardian on 5xx / 503; 4xx client errors are definitive.
-          if (resp.status >= 500 && resp.status < 600) {
-            lastError = apiError;
-            break;
-          }
-          throw apiError;
-        } catch (err) {
-          if (err instanceof MintApiError && err.httpStatus < 500) {
-            throw err;
-          }
-          const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
-          const isStaleSocket =
-            attempt === 0 &&
-            (causeCode === 'ECONNRESET' ||
-              causeCode === 'UND_ERR_SOCKET' ||
-              causeCode === 'EPIPE');
-          if (isStaleSocket) {
-            continue;
-          }
-          lastError =
-            err instanceof MintApiError || err instanceof NetworkError
-              ? err
-              : new NetworkError(
-                  `Mint request ${method} ${baseUrl}${path} failed: ${err instanceof Error ? err.message : String(err)}`,
-                  { cause: err },
-                );
-          break;
-        } finally {
-          clearTimeout(timer);
+        const text = await readResponseTextWithLimit(
+          resp,
+          this.maxResponseBytes,
+          `Mint ${method} ${path}`,
+        );
+        if (resp.ok) {
+          return JSON.parse(text) as T;
         }
+
+        let parsedErr: { code?: number; detail?: string } | null = null;
+        try {
+          parsedErr = JSON.parse(text) as { code?: number; detail?: string };
+        } catch {
+          // non-JSON error
+        }
+
+        const apiError =
+          parsedErr && typeof parsedErr.code === 'number'
+            ? new MintApiError(resp.status, parsedErr.code, parsedErr.detail ?? text)
+            : new NetworkError(`Mint HTTP ${resp.status} on ${method} ${path}: ${text}`, {
+                status: resp.status,
+              });
+
+        throw apiError;
+      } catch (err) {
+        if (err instanceof MintApiError && err.httpStatus < 500) {
+          throw err;
+        }
+        const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
+        const isStaleSocket =
+          attempt === 0 &&
+          (causeCode === 'ECONNRESET' || causeCode === 'UND_ERR_SOCKET' || causeCode === 'EPIPE');
+        if (isStaleSocket) {
+          continue;
+        }
+        lastError =
+          err instanceof MintApiError || err instanceof NetworkError
+            ? err
+            : new NetworkError(
+                `Mint request ${method} ${baseUrl}${path} failed: ${err instanceof Error ? err.message : String(err)}`,
+                { cause: err },
+              );
+        break;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw lastError ?? new NetworkError(`Mint request failed for ${baseUrl}${path}`);
+  }
+
+  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+    const rawBody =
+      body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+    let lastError: unknown;
+    for (const baseUrl of this.urls) {
+      try {
+        return await this.requestUrl<T>(baseUrl, method, path, rawBody);
+      } catch (err) {
+        if (err instanceof MintApiError && err.httpStatus < 500) {
+          throw err;
+        }
+        lastError = err;
+      }
+    }
+    throw lastError ?? new NetworkError(`All mint gateways failed for ${method} ${path}`);
+  }
+
+  /**
+   * Query up to all distinct guardian URLs in parallel and return all successful responses.
+   * Used for multi-guardian BFT cross-checks (H1, C2, M7).
+   */
+  async queryGuardians<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+  ): Promise<Array<{ url: string; data: T }>> {
+    const rawBody =
+      body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+    const settled = await Promise.allSettled(
+      this.urls.map(async (url) => ({
+        url,
+        data: await this.requestUrl<T>(url, method, path, rawBody),
+      })),
+    );
+    const results: Array<{ url: string; data: T }> = [];
+    for (const s of settled) {
+      if (s.status === 'fulfilled') {
+        results.push(s.value);
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Query independent guardian URLs in parallel and require at least `requiredAgreement`
+   * responses to agree on `canonicalKey(data)` (C2, H1).
+   *
+   * Note: When a federation advertises `k` distinct guardian URLs (`k < requiredAgreement`, e.g.
+   * single-gateway deployments or devnet), `effectiveRequired = min(requiredAgreement, urls.length)`
+   * unless `strictDistinctUrls: true` is passed.
+   */
+  async queryQuorum<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body: unknown,
+    options: {
+      requiredAgreement: number;
+      canonicalKey: (data: T) => string;
+      strictDistinctUrls?: boolean;
+      label?: string;
+    },
+  ): Promise<T> {
+    const needed = options.strictDistinctUrls
+      ? options.requiredAgreement
+      : Math.max(1, Math.min(options.requiredAgreement, this.urls.length));
+
+    if (this.urls.length < needed) {
+      throw new AttestationError(
+        `${options.label ?? path}: only ${this.urls.length} distinct guardian URL(s) available, need ${needed} for quorum`,
+      );
+    }
+
+    const responses = await this.queryGuardians<T>(method, path, body);
+    if (responses.length < needed) {
+      throw new AttestationError(
+        `${options.label ?? path}: only ${responses.length} guardian(s) responded, need ${needed} for quorum`,
+      );
+    }
+
+    const counts = new Map<string, { count: number; sample: T }>();
+    for (const r of responses) {
+      const k = options.canonicalKey(r.data);
+      const entry = counts.get(k);
+      if (entry) {
+        entry.count++;
+        if (entry.count >= needed) return entry.sample;
+      } else {
+        const fresh = { count: 1, sample: r.data };
+        counts.set(k, fresh);
+        if (fresh.count >= needed) return fresh.sample;
       }
     }
 
-    throw lastError ?? new NetworkError(`All mint gateways failed for ${method} ${path}`);
+    throw new AttestationError(
+      `${options.label ?? path}: guardians disagreed (no canonical response reached quorum of ${needed} across ${responses.length} responses)`,
+    );
   }
 
   async getHealth(): Promise<{ status: string }> {
@@ -159,11 +277,11 @@ export class ScrupleMintClient {
     return this.request<MerklePathResponse>('GET', `/v1/merkle/path/${treeId}/${leafIndex}`);
   }
 
+  /** L3: Serialize `amount_grains` directly as an exact decimal JSON integer (lossless > 2^53). */
   async createMintQuote(amountGrains: bigint, claimPubkeyHex: string): Promise<MintQuote> {
-    return this.request<MintQuote>('POST', '/v1/mint/quote/xsl', {
-      amount_grains: Number(amountGrains),
-      claim_pubkey: claimPubkeyHex,
-    });
+    const amountDecimal = validatePositiveU62Decimal(amountGrains, 'amount_grains');
+    const rawBody = `{"amount_grains":${amountDecimal},"claim_pubkey":${JSON.stringify(claimPubkeyHex)}}`;
+    return this.request<MintQuote>('POST', '/v1/mint/quote/xsl', rawBody);
   }
 
   async getMintQuote(quoteId: string): Promise<MintQuote> {
@@ -178,20 +296,41 @@ export class ScrupleMintClient {
     return this.request<SwapResponse>('POST', '/v1/swap', req);
   }
 
+  /** L3: Serialize `amount_grains` directly as an exact decimal JSON integer (lossless > 2^53). */
   async createMeltQuote(
     address: string,
     amountGrains: bigint,
     speed: MeltSpeed = 'batched',
   ): Promise<MeltQuote> {
-    return this.request<MeltQuote>('POST', '/v1/melt/quote/xsl', {
-      address,
-      amount_grains: Number(amountGrains),
-      speed,
-    });
+    const amountDecimal = validatePositiveU62Decimal(amountGrains, 'amount_grains');
+    const rawBody = `{"address":${JSON.stringify(address)},"amount_grains":${amountDecimal},"speed":${JSON.stringify(speed)}}`;
+    return this.request<MeltQuote>('POST', '/v1/melt/quote/xsl', rawBody);
   }
 
   async getMeltQuote(quoteId: string): Promise<MeltQuote> {
     return this.request<MeltQuote>('GET', `/v1/melt/quote/xsl/${encodeURIComponent(quoteId)}`);
+  }
+
+  async getMeltQuoteQuorum(quoteId: string, requiredAgreement: number): Promise<MeltQuote> {
+    return this.queryQuorum<MeltQuote>(
+      'GET',
+      `/v1/melt/quote/xsl/${encodeURIComponent(quoteId)}`,
+      undefined,
+      {
+        requiredAgreement,
+        label: `GET /v1/melt/quote/xsl/${quoteId}`,
+        canonicalKey: (q) =>
+          JSON.stringify({
+            quote_id: q.quote_id,
+            address: q.address,
+            amount_grains: q.amount_grains,
+            fee_reserve_grains: q.fee_reserve_grains,
+            state: q.state,
+            change_leaf_indices: q.change_leaf_indices ?? [],
+            refund_leaf_index: q.refund_leaf_index ?? null,
+          }),
+      },
+    );
   }
 
   async submitMelt(req: MeltRequest): Promise<MeltResponse> {
@@ -205,9 +344,54 @@ export class ScrupleMintClient {
     });
   }
 
+  async checkStateQuorum(
+    treeId: number,
+    nullifiersHex: string[],
+    requiredAgreement: number,
+  ): Promise<CheckStateResponse> {
+    return this.queryQuorum<CheckStateResponse>(
+      'POST',
+      '/v1/checkstate',
+      { tree_id: treeId, nullifiers: nullifiersHex },
+      {
+        requiredAgreement,
+        label: 'POST /v1/checkstate',
+        canonicalKey: (r) => JSON.stringify({ tree_id: r.tree_id, states: r.states }),
+      },
+    );
+  }
+
   async restoreHints(hintTagsHex: string[]): Promise<RestoreResponse> {
     return this.request<RestoreResponse>('POST', '/v1/restore', {
       hint_tags: hintTagsHex,
     });
+  }
+
+  /**
+   * Query all distinct guardians for `/v1/restore` hints and return the deduplicated union
+   * of all returned hint entries (each candidate is subsequently Merkle-inclusion verified
+   * against an ML-DSA-65 quorum-attested root by `EcashWallet.restoreFromSeed`!).
+   */
+  async restoreHintsMultiGuardian(
+    hintTagsHex: string[],
+    minResponders: number,
+  ): Promise<RestoreResponse> {
+    const needed = Math.max(1, Math.min(minResponders, this.urls.length));
+    const responses = await this.queryGuardians<RestoreResponse>('POST', '/v1/restore', {
+      hint_tags: hintTagsHex,
+    });
+    if (responses.length < needed) {
+      throw new AttestationError(
+        `POST /v1/restore: only ${responses.length} guardian(s) responded, need ${needed}`,
+      );
+    }
+    const seen = new Map<string, RestoreResponse['hints'][number]>();
+    for (const r of responses) {
+      for (const h of r.data.hints ?? []) {
+        const key = `${h.tree_id}:${h.leaf_index}:${h.tag.toLowerCase()}`;
+        if (!seen.has(key)) seen.set(key, h);
+      }
+    }
+    return { hints: [...seen.values()] };
   }
 }
