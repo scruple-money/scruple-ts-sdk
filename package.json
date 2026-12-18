@@ -1,0 +1,91 @@
+{
+  "name": "@scruple/sdk",
+  "version": "0.1.0",
+  "description": "Universal TypeScript SDK for building Scruple (XSL / ℈) post-quantum on-chain and SIP-0002 federated eCash wallets",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "keywords": [
+    "scruple",
+    "xsl",
+    "ecash",
+    "sip-0002",
+    "wallet",
+    "post-quantum",
+    "sqisign",
+    "stark",
+    "electrum",
+    "typescript",
+    "sdk"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/scruple-money/scruple-ts-sdk"
+  },
+  "homepage": "https://scruple.money",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./crypto": {
+      "types": "./dist/crypto/index.d.ts",
+      "import": "./dist/crypto/index.js",
+      "require": "./dist/crypto/index.cjs"
+    },
+    "./onchain": {
+      "types": "./dist/onchain/index.d.ts",
+      "import": "./dist/onchain/index.js",
+      "require": "./dist/onchain/index.cjs"
+    },
+    "./ecash": {
+      "types": "./dist/ecash/index.d.ts",
+      "import": "./dist/ecash/index.js",
+      "require": "./dist/ecash/index.cjs"
+    },
+    "./electrum": {
+      "types": "./dist/providers/electrum.d.ts",
+      "import": "./dist/providers/electrum.js",
+      "require": "./dist/providers/electrum.cjs"
+    },
+    "./rpc": {
+      "types": "./dist/providers/rpc.d.ts",
+      "import": "./dist/providers/rpc.js",
+      "require": "./dist/providers/rpc.cjs"
+    },
+    "./storage": {
+      "types": "./dist/storage/index.d.ts",
+      "import": "./dist/storage/index.js",
+      "require": "./dist/storage/index.cjs"
+    },
+    "./wasm": "./dist/wasm/scruple_sdk_wasm_bg.wasm"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "bash wasm/build-wasm.sh",
+    "build:ts": "tsup && cp src/wasm/pkg/scruple_sdk_wasm_bg.wasm dist/wasm/scruple_sdk_wasm_bg.wasm",
+    "build": "npm run build:wasm && npm run build:ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1",
+    "ws": "^8.18.1"
+  }
+}

@@ -1,0 +1,32 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: cargo
+    directory: /wasm
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - "area: wasm"
+    ignore:
+      # Pinned strictly to match Scruple L1 deterministic SQIsign HD derivation bit-for-bit.
+      - dependency-name: sqisign-rs
+      - dependency-name: sqisign-verify
+      - dependency-name: rand_chacha
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - "area: ci"
+    open-pull-requests-limit: 5

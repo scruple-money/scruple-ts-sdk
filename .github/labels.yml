@@ -1,0 +1,65 @@
+# Curated GitHub label catalog for scruple-money/scruple-ts-sdk
+# Applied via `gh label create --force` during repository provisioning.
+
+# Type labels
+- name: bug
+  color: "d73a4a"
+  description: Something isn't working as expected
+- name: enhancement
+  color: "a2eeef"
+  description: New feature, API improvement, or ergonomics request
+- name: security
+  color: "b60205"
+  description: Security hardening, attestation verification, or key-safety fix
+- name: performance
+  color: "fbca04"
+  description: WASM bundle size, SQIsign/STARK latency, or sync throughput optimization
+- name: documentation
+  color: "0075ca"
+  description: Improvements or additions to README, examples, or API docs
+- name: dependencies
+  color: "0366d6"
+  description: Pull requests that update npm, Cargo, or GitHub Actions dependencies
+- name: breaking-change
+  color: "e11d48"
+  description: Backwards-incompatible SDK API or storage format change
+
+# Area labels
+- name: "area: wasm"
+  color: "5319e7"
+  description: Rust-to-WebAssembly crypto engine (SQIsign, STARKs, ML-DSA-65, codec)
+- name: "area: onchain"
+  color: "1d76db"
+  description: L1 HD wallet, UTXO coin selection, FSS-RBF, and WalletFileEnvelope v1
+- name: "area: ecash"
+  color: "0e8a16"
+  description: SIP-0002 federated eCash wallet, mint client, P2PK/HTLC, and seed restore
+- name: "area: providers"
+  color: "006b75"
+  description: Electrum (HTTP/WS) and scrupled JSON-RPC chain providers
+- name: "area: storage"
+  color: "c2e0c6"
+  description: Storage adapters (Memory, JSON file, IndexedDB, Chrome, Encrypted)
+- name: "area: ci"
+  color: "bfd4f2"
+  description: GitHub Actions CI, release automation, and packaging
+
+# Triage & community labels
+- name: good first issue
+  color: "7057ff"
+  description: Good entry point for newcomers to the codebase
+- name: help wanted
+  color: "008672"
+  description: Extra attention or community contribution is welcome
+- name: "priority: high"
+  color: "d93f0b"
+  description: High-priority issue impacting wallet developers or user funds
+- name: question
+  color: "d876e3"
+  description: Further information or clarification is requested
+- name: duplicate
+  color: "cfd3d7"
+  description: This issue or pull request already exists
+- name: wontfix
+  color: "ffffff"
+  description: Out of scope or will not be worked on

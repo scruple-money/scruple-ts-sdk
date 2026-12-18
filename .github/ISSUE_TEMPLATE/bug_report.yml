@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug in @scruple/sdk (on-chain, eCash, Electrum/RPC, WASM, or storage)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/scruple-money/scruple-ts-sdk/security/advisories/new) instead of a public issue.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - On-Chain Wallet / Coin Selection / FSS-RBF
+        - SIP-0002 eCash Wallet / Mint Client
+        - WASM Crypto Engine (SQIsign / STARK / ML-DSA-65 / Envelope)
+        - Providers (Electrum / scrupled RPC)
+        - Storage Adapters
+        - Build / Bundler / Types
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime Environment
+      options:
+        - Node.js 20+
+        - Browser (Vite / Webpack / Next.js)
+        - Chrome / WebExtension (MV3)
+        - Bun / Deno
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: SDK Version / Commit SHA
+      placeholder: "e.g. 0.1.0 or commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Include a short TypeScript snippet, error stack trace, or test case.
+      render: typescript
+    validations:
+      required: true

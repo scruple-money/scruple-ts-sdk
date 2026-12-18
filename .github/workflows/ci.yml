@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_BINDGEN_VERSION: "0.2.130"
+
+jobs:
+  wasm:
+    name: Rust WASM (fmt, clippy, build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and WASM target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm -> target
+
+      - name: Cache wasm-bindgen-cli
+        id: cache-wasm-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-${{ runner.os }}-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}" --locked
+
+      - name: Check formatting (rustfmt)
+        working-directory: wasm
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (wasm32-unknown-unknown)
+        working-directory: wasm
+        run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: Build WASM engine
+        run: bash wasm/build-wasm.sh
+
+      - name: Upload compiled WASM pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scruple-sdk-wasm-pkg
+          path: src/wasm/pkg/
+          retention-days: 1
+
+  typescript:
+    name: TypeScript & Tests (Node ${{ matrix.node }})
+    needs: wasm
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Download compiled WASM pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: scruple-sdk-wasm-pkg
+          path: src/wasm/pkg/
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build ESM, CJS, and TypeScript declarations
+        run: npm run build:ts
+
+      - name: Run full unit & cryptographic test suite
+        run: npm test
+
+      - name: Smoke test built ESM & CJS bundles
+        run: |
+          node -e "import('./dist/index.js').then(async (sdk) => { const m = await sdk.generateMnemonic(); const s = await sdk.mnemonicToSeed(m); const k = await sdk.deriveHdKey(s.masterSeedHex, 0); if (!k.mainnetAddress.startsWith('xsl1p')) process.exit(1); console.log('ESM smoke OK:', k.mainnetAddress); })"
+          node -e "const sdk = require('./dist/index.cjs'); (async () => { const m = await sdk.generateMnemonic(); if (m.split(' ').length !== 24) process.exit(1); console.log('CJS smoke OK'); })()"

@@ -1,0 +1,11 @@
+# Core cryptography, WASM engine, wallet logic, and release workflows require maintainer review.
+
+* @barrydeen
+
+/wasm/ @barrydeen
+/src/crypto/ @barrydeen
+/src/onchain/ @barrydeen
+/src/ecash/ @barrydeen
+/src/providers/ @barrydeen
+/src/storage/ @barrydeen
+/.github/ @barrydeen

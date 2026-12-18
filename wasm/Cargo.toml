@@ -1,0 +1,43 @@
+[package]
+name = "scruple-sdk-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Post-quantum L1 (SQIsign, BLAKE3, Bech32m, FSS-RBF, WalletFileEnvelope) and SIP-0002 eCash (Winterfell STARK, ML-DSA-65, scashA) WebAssembly engine for @scruple/sdk"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+bip39 = "2"
+blake3 = { version = "1.5", features = ["pure"] }
+chacha20poly1305 = "0.10"
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+getrandom = { version = "0.2", features = ["js"] }
+hex = "0.4"
+rand = "0.8"
+rand_chacha = "0.3"
+scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "43ee6b8173647fd3764d93faeef9b3bf1dd2c40e" }
+scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "43ee6b8173647fd3764d93faeef9b3bf1dd2c40e" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Pinned to exact patch versions to match Scruple L1 deterministic HD derivation bit-for-bit.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
+thiserror = "2.0"
+wasm-bindgen = "=0.2.130"
+zeroize = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package.winterfell]
+opt-level = 3
+
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3

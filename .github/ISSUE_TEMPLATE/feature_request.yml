@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest a new SDK feature, provider, adapter, or ergonomics improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What wallet or app workflow are you trying to build?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed API or Behavior
+      description: Sketch the TypeScript API or behavior you'd like to see.
+      render: typescript
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Links to SIPs, other Scruple repos, or runtime constraints (Node/Browser/React Native).

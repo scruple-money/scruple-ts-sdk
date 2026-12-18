@@ -1,0 +1,7 @@
+node_modules/
+dist/
+wasm/target/
+src/wasm/pkg/
+*.log
+.DS_Store
+coverage/

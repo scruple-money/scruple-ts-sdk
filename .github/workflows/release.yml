@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_BINDGEN_VERSION: "0.2.130"
+
+jobs:
+  release:
+    name: Build, Verify & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: npm
+
+      - name: Cache Cargo registry and WASM target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm -> target
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}" --locked
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build WASM + TypeScript package
+        run: npm run build
+
+      - name: Typecheck & run full test suite
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Pack npm tarball and generate SHA256SUMS
+        run: |
+          mkdir -p release-assets
+          TARBALL=$(npm pack --pack-destination release-assets | tail -n 1)
+          cp dist/wasm/scruple_sdk_wasm_bg.wasm release-assets/
+          (cd release-assets && sha256sum "${TARBALL}" scruple_sdk_wasm_bg.wasm > SHA256SUMS.txt)
+          ls -lh release-assets
+
+      - name: Publish to npm (when NPM_TOKEN is configured)
+        if: ${{ secrets.NPM_TOKEN != '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tgz
+            release-assets/scruple_sdk_wasm_bg.wasm
+            release-assets/SHA256SUMS.txt
