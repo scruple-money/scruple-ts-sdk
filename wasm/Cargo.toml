@@ -17,7 +17,7 @@ chacha20poly1305 = "0.10"
 fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"
-rand = "0.8"
+rand = "0.10"
 rand_chacha = "0.3"
 scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "43ee6b8173647fd3764d93faeef9b3bf1dd2c40e" }
 scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "43ee6b8173647fd3764d93faeef9b3bf1dd2c40e" }
