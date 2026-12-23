@@ -3,7 +3,7 @@
 [![CI](https://github.com/scruple-money/scruple-ts-sdk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/scruple-money/scruple-ts-sdk/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![TypeScript 5.8+](https://img.shields.io/badge/TypeScript-5.8%2B-3178c6.svg)](https://www.typescriptlang.org/)
-[![Node.js 20+](https://img.shields.io/badge/node-20%2B-339933.svg)](https://nodejs.org/)
+[![Node.js 22+](https://img.shields.io/badge/node-22%2B-339933.svg)](https://nodejs.org/)
 [![WASM](https://img.shields.io/badge/crypto-Rust%20%E2%86%92%20WASM-654ff0.svg)](./wasm/)
 [![Post-Quantum](https://img.shields.io/badge/post--quantum-SQIsign%20%7C%20STARK%20%7C%20ML--DSA--65-0e8a16.svg)](https://github.com/scruple-money/sips/blob/master/sip-0002.md)
 

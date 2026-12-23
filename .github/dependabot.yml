@@ -6,7 +6,25 @@ updates:
       interval: weekly
     labels:
       - dependencies
-    open-pull-requests-limit: 5
+    groups:
+      npm-dependencies:
+        dependency-type: production
+        patterns:
+          - "*"
+      npm-dev-dependencies:
+        dependency-type: development
+        patterns:
+          - "*"
+    ignore:
+      # Keep @types/node aligned with minimum supported Node.js LTS (engines.node >= 22).
+      - dependency-name: "@types/node"
+        update-types:
+          - "version-update:semver-major"
+      # TypeScript 7 drops the JS compiler API required by tsup / rollup-plugin-dts.
+      - dependency-name: typescript
+        update-types:
+          - "version-update:semver-major"
+    open-pull-requests-limit: 3
 
   - package-ecosystem: cargo
     directory: /wasm
@@ -15,12 +33,46 @@ updates:
     labels:
       - dependencies
       - "area: wasm"
+    groups:
+      wasm-cargo-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
     ignore:
       # Pinned strictly to match Scruple L1 deterministic SQIsign HD derivation bit-for-bit.
       - dependency-name: sqisign-rs
       - dependency-name: sqisign-verify
       - dependency-name: rand_chacha
-    open-pull-requests-limit: 5
+      # Pinned to exact WASM_BINDGEN_VERSION in CI and release workflows.
+      - dependency-name: wasm-bindgen
+      # Coupled to scruple-cash-core (scruple-mint) and getrandom 0.2 WASM support.
+      # For 0.x crates, Dependabot treats 0.x -> 0.y breaking bumps as semver-minor.
+      - dependency-name: argon2
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: base64
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: bip39
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: chacha20poly1305
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: getrandom
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: rand
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+    open-pull-requests-limit: 3
 
   - package-ecosystem: github-actions
     directory: /
@@ -29,4 +81,8 @@ updates:
     labels:
       - dependencies
       - "area: ci"
-    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2

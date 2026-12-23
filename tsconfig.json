@@ -16,7 +16,6 @@
     "sourceMap": true,
     "outDir": "dist",
     "rootDir": ".",
-    "baseUrl": ".",
     "paths": {
       "@scruple/sdk": ["./src/index.ts"],
       "@scruple/sdk/*": ["./src/*"]
