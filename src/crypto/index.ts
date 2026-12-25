@@ -49,6 +49,46 @@ function wrapError<T>(fn: () => T, ErrorCtor: new (msg: string, cause?: unknown)
   }
 }
 
+async function wrapAsyncError<T>(
+  fn: () => Promise<T>,
+  ErrorCtor: new (msg: string, cause?: unknown) => Error = CryptoError,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof ErrorCtor) throw err;
+    throw new ErrorCtor(err instanceof Error ? err.message : String(err), err);
+  }
+}
+
+/**
+ * Optional native STARK prover backend for Node.js / server runtimes (e.g., a native Rust
+ * binary or N-API addon wrapping `scruple-cash-zk` with Rayon multithreading + SIMD/AVX2).
+ *
+ * Methods receive and return the exact same wire JSON DTOs as `scruple-sdk-wasm`.
+ */
+export interface NativeEcashProver {
+  prepareAndProveSwap(requestJson: string): Promise<string>;
+  prepareAndProveMelt?(requestJson: string): Promise<string>;
+  verifyStarkProof?(publicInputsJson: string, starkProofB64: string): Promise<boolean>;
+}
+
+let registeredNativeProver: NativeEcashProver | null = null;
+
+/**
+ * Register a process-wide native STARK prover backend to accelerate `prepareAndProveSwap`,
+ * `prepareAndProveMelt`, and optionally `verifyStarkProof`. Pass `null` to restore the
+ * built-in WebAssembly engine.
+ */
+export function setNativeEcashProver(prover: NativeEcashProver | null): void {
+  registeredNativeProver = prover;
+}
+
+/** Return the currently registered native STARK prover backend, or `null` if using WASM. */
+export function getNativeEcashProver(): NativeEcashProver | null {
+  return registeredNativeProver;
+}
+
 // ================================================================================================
 // 1. MNEMONICS, HASHING, ADDRESSES & SQISIGN HD DERIVATION
 // ================================================================================================
@@ -1086,36 +1126,36 @@ export async function prepareAndProveSwap(params: {
   inputs: ProveInputNote[];
   outputs: ProveOutputNote[];
 }): Promise<SwapRequest> {
+  const requestJson = JSON.stringify({
+    federation_id_hex: params.federationId,
+    request_id: params.requestId,
+    in_tree_id: params.inTreeId,
+    out_tree_id: params.outTreeId,
+    anchor_root_hex: params.anchorRootHex,
+    fee: params.feeGrains.toString(),
+    inputs: params.inputs.map((i) => ({
+      amount: i.amount.toString(),
+      lock_hash_hex: i.lockHashHex,
+      secret_hex: i.secretHex,
+      leaf_index: i.leafIndex,
+      merkle_siblings_hex: i.merkleSiblingsHex,
+      lock_auth: mapLockAuth(i.lockAuth),
+    })),
+    outputs: params.outputs.map((o) => ({
+      amount: o.amount.toString(),
+      lock_hash_hex: o.lockHashHex,
+      note_id_hex: o.noteIdHex,
+      recovery_hint: o.recoveryHint ?? null,
+    })),
+  });
+
+  const nativeProver = registeredNativeProver;
+  if (nativeProver) {
+    return wrapAsyncError(async () => JSON.parse(await nativeProver.prepareAndProveSwap(requestJson)) as SwapRequest);
+  }
+
   const w = await initScrupleCrypto();
-  return wrapError(
-    () =>
-      JSON.parse(
-        w.ecash_prepare_and_prove_swap(
-          JSON.stringify({
-            federation_id_hex: params.federationId,
-            request_id: params.requestId,
-            in_tree_id: params.inTreeId,
-            out_tree_id: params.outTreeId,
-            anchor_root_hex: params.anchorRootHex,
-            fee: params.feeGrains.toString(),
-            inputs: params.inputs.map((i) => ({
-              amount: i.amount.toString(),
-              lock_hash_hex: i.lockHashHex,
-              secret_hex: i.secretHex,
-              leaf_index: i.leafIndex,
-              merkle_siblings_hex: i.merkleSiblingsHex,
-              lock_auth: mapLockAuth(i.lockAuth),
-            })),
-            outputs: params.outputs.map((o) => ({
-              amount: o.amount.toString(),
-              lock_hash_hex: o.lockHashHex,
-              note_id_hex: o.noteIdHex,
-              recovery_hint: o.recoveryHint ?? null,
-            })),
-          }),
-        ),
-      ) as SwapRequest,
-  );
+  return wrapError(() => JSON.parse(w.ecash_prepare_and_prove_swap(requestJson)) as SwapRequest);
 }
 
 export async function prepareAndProveMelt(params: {
@@ -1136,44 +1176,44 @@ export async function prepareAndProveMelt(params: {
   refundLockHashHex?: string;
   refundRecoveryHint?: RecoveryHintEnvelope;
 }): Promise<MeltRequest> {
+  const requestJson = JSON.stringify({
+    federation_id_hex: params.federationId,
+    request_id: params.requestId,
+    quote_id: params.quoteId,
+    in_tree_id: params.inTreeId,
+    out_tree_id: params.outTreeId,
+    anchor_root_hex: params.anchorRootHex,
+    target_addr_version: params.targetAddrVersion,
+    target_addr_hash_hex: params.targetAddrHashHex,
+    payout_grains: params.payoutGrains.toString(),
+    fee_reserve_grains: params.feeReserveGrains.toString(),
+    fee: params.feeGrains.toString(),
+    inputs: params.inputs.map((i) => ({
+      amount: i.amount.toString(),
+      lock_hash_hex: i.lockHashHex,
+      secret_hex: i.secretHex,
+      leaf_index: i.leafIndex,
+      merkle_siblings_hex: i.merkleSiblingsHex,
+      lock_auth: mapLockAuth(i.lockAuth),
+    })),
+    change_outputs: params.changeOutputs.map((o) => ({
+      amount: o.amount.toString(),
+      lock_hash_hex: o.lockHashHex,
+      note_id_hex: o.noteIdHex,
+      recovery_hint: o.recoveryHint ?? null,
+    })),
+    refund_note_id_hex: params.refundNoteIdHex,
+    refund_lock_hash_hex: params.refundLockHashHex,
+    refund_recovery_hint: params.refundRecoveryHint ?? null,
+  });
+
+  const nativeProver = registeredNativeProver;
+  if (nativeProver?.prepareAndProveMelt) {
+    return wrapAsyncError(async () => JSON.parse(await nativeProver.prepareAndProveMelt!(requestJson)) as MeltRequest);
+  }
+
   const w = await initScrupleCrypto();
-  return wrapError(
-    () =>
-      JSON.parse(
-        w.ecash_prepare_and_prove_melt(
-          JSON.stringify({
-            federation_id_hex: params.federationId,
-            request_id: params.requestId,
-            quote_id: params.quoteId,
-            in_tree_id: params.inTreeId,
-            out_tree_id: params.outTreeId,
-            anchor_root_hex: params.anchorRootHex,
-            target_addr_version: params.targetAddrVersion,
-            target_addr_hash_hex: params.targetAddrHashHex,
-            payout_grains: params.payoutGrains.toString(),
-            fee_reserve_grains: params.feeReserveGrains.toString(),
-            fee: params.feeGrains.toString(),
-            inputs: params.inputs.map((i) => ({
-              amount: i.amount.toString(),
-              lock_hash_hex: i.lockHashHex,
-              secret_hex: i.secretHex,
-              leaf_index: i.leafIndex,
-              merkle_siblings_hex: i.merkleSiblingsHex,
-              lock_auth: mapLockAuth(i.lockAuth),
-            })),
-            change_outputs: params.changeOutputs.map((o) => ({
-              amount: o.amount.toString(),
-              lock_hash_hex: o.lockHashHex,
-              note_id_hex: o.noteIdHex,
-              recovery_hint: o.recoveryHint ?? null,
-            })),
-            refund_note_id_hex: params.refundNoteIdHex,
-            refund_lock_hash_hex: params.refundLockHashHex,
-            refund_recovery_hint: params.refundRecoveryHint ?? null,
-          }),
-        ),
-      ) as MeltRequest,
-  );
+  return wrapError(() => JSON.parse(w.ecash_prepare_and_prove_melt(requestJson)) as MeltRequest);
 }
 
 export async function verifyStarkProof(
@@ -1191,22 +1231,24 @@ export async function verifyStarkProof(
   },
   starkProofB64: string,
 ): Promise<boolean> {
+  const publicInputsJson = JSON.stringify({
+    federation_id_hex: publicInputs.federationId,
+    in_tree_id: publicInputs.inTreeId,
+    out_tree_id: publicInputs.outTreeId,
+    anchor_root_hex: publicInputs.anchorRootHex,
+    nullifiers_hex: publicInputs.nullifiersHex,
+    out_commitments_hex: publicInputs.outCommitmentsHex,
+    in_lock_hashes_hex: publicInputs.inLockHashesHex,
+    melt_amount: publicInputs.meltAmountGrains.toString(),
+    fee: publicInputs.feeGrains.toString(),
+    bind_digest_hex: publicInputs.bindDigestHex,
+  });
+
+  const nativeProver = registeredNativeProver;
+  if (nativeProver?.verifyStarkProof) {
+    return wrapAsyncError(() => nativeProver.verifyStarkProof!(publicInputsJson, starkProofB64));
+  }
+
   const w = await initScrupleCrypto();
-  return wrapError(() =>
-    w.ecash_verify_stark_proof(
-      JSON.stringify({
-        federation_id_hex: publicInputs.federationId,
-        in_tree_id: publicInputs.inTreeId,
-        out_tree_id: publicInputs.outTreeId,
-        anchor_root_hex: publicInputs.anchorRootHex,
-        nullifiers_hex: publicInputs.nullifiersHex,
-        out_commitments_hex: publicInputs.outCommitmentsHex,
-        in_lock_hashes_hex: publicInputs.inLockHashesHex,
-        melt_amount: publicInputs.meltAmountGrains.toString(),
-        fee: publicInputs.feeGrains.toString(),
-        bind_digest_hex: publicInputs.bindDigestHex,
-      }),
-      starkProofB64,
-    ),
-  );
+  return wrapError(() => w.ecash_verify_stark_proof(publicInputsJson, starkProofB64));
 }
