@@ -966,5 +966,32 @@ describe('SIP-0002 Prepared Receive Secrets (Seedless Bearer Swap-on-Receipt, Is
     expect(imported.alreadyImported).toBe(false);
     expect(subWallet.ecash.getBalance(fedId)).toBe(39_999n);
     expect(subWallet.ecash.listPreparedReservations(fedId, 1)).toEqual([1]);
+
+    // Refill sub-wallet back to 2 secrets ([1, 2]) and pass refilledBundle into standalone
+    // `receiveWithPrepared` reusing the SAME `walStore`: must merge newly refilled counter 2
+    // rather than discarding `refilledBundle`, AND never resurrect consumed counter 0!
+    const refilledSubBundle = await subWallet.prepareReceiveSecrets(fedId, 2);
+    expect(refilledSubBundle.secrets.map((s) => s.counter)).toEqual([1, 2]);
+
+    // First verify stale `subBundle` (containing already-consumed counter 0) via `walStore`
+    // rejects spent token BEFORE touching secrets while keeping counter 0 excluded.
+    await expect(
+      receiveWithPrepared(inToken, subBundle, { storage: walStore }),
+    ).rejects.toMatchObject({ code: 'TOKEN_ALREADY_SPENT' });
+    const afterStale = deserializePreparedReceiveBundle(
+      (await walStore.get(`prepared-receive:${fedId}`))!,
+    );
+    expect(afterStale.secrets.map((s) => s.counter)).toEqual([1]);
+    expect(afterStale.consumedSlots).toEqual(['1:0']);
+
+    // Now pass `refilledSubBundle` ([1, 2]) with the SAME `walStore`: new counter 2 MUST merge in!
+    await expect(
+      receiveWithPrepared(inToken, refilledSubBundle, { storage: walStore }),
+    ).rejects.toMatchObject({ code: 'TOKEN_ALREADY_SPENT' });
+    const afterRefill = deserializePreparedReceiveBundle(
+      (await walStore.get(`prepared-receive:${fedId}`))!,
+    );
+    expect(afterRefill.secrets.map((s) => s.counter)).toEqual([1, 2]);
+    expect(afterRefill.consumedSlots).toEqual(['1:0']);
   });
 });

@@ -1197,9 +1197,11 @@ export async function receiveWithPrepared(
     options?.storageKey ??
     `prepared-receive:${bundleOrVault.federation.info.federation_id.toLowerCase()}`;
 
-  // If durable storage already holds a persisted state for this key (e.g. a pre-swap WAL from an
-  // interrupted previous attempt), load it so crash-retries resume idempotently.
-  let effectiveBundle = bundleOrVault;
+  // If durable storage already holds a persisted state for this federation, merge `bundleOrVault`
+  // via `updateBundle()` so BOTH crash-retries with a stale bundle (preserving `pendingWal`,
+  // `consumedSlots`, and monotonic epochs/caps) AND newly refilled bundles from
+  // `prepareReceiveSecrets()` work seamlessly.
+  let vault: PreparedReceiveVault;
   if (options?.storage) {
     const persisted = await options.storage.get(storageKey);
     if (persisted) {
@@ -1208,15 +1210,18 @@ export async function receiveWithPrepared(
         loaded.federation.info.federation_id.toLowerCase() ===
         bundleOrVault.federation.info.federation_id.toLowerCase()
       ) {
-        effectiveBundle = loaded;
+        vault = new PreparedReceiveVault(loaded, { ...options, storageKey });
+        await vault.updateBundle(bundleOrVault);
+      } else {
+        vault = new PreparedReceiveVault(bundleOrVault, { ...options, storageKey });
       }
+    } else {
+      vault = new PreparedReceiveVault(bundleOrVault, { ...options, storageKey });
     }
+  } else {
+    vault = new PreparedReceiveVault(bundleOrVault, { ...options, storageKey });
   }
 
-  const vault = new PreparedReceiveVault(effectiveBundle, {
-    ...options,
-    storageKey,
-  });
   const receipt = await vault.receive(tokenStr);
   return { receipt, updatedBundle: vault.getBundle() };
 }
