@@ -565,6 +565,13 @@ export interface PendingPreparedReceiveWal {
   readonly bindDigestHex: string;
   readonly recoveryHints: RecoveryHintEnvelope[];
   readonly inputNullifiersHex: string[];
+  /**
+   * Incoming plain bearer `scashA...` token string persisted before `POST /v1/swap` so
+   * `PreparedReceiveVault.recoverPending()` can self-recover across restarts without the caller
+   * retaining the token in memory. Optional for backward compatibility with legacy WAL fixtures;
+   * treated as bearer secret material and never echoed in `toString()` or error messages.
+   */
+  readonly tokenStr?: string;
   readonly createdAtUnix: number;
 }
 
@@ -602,6 +609,14 @@ export interface PreparedReceiveReceipt {
   readonly version: 1;
   readonly federationId: string;
   readonly inTreeId: number;
+  /**
+   * Input nullifiers reported by the locked prepared-receive vault.
+   *
+   * **Security note:** Guardian ML-DSA-65 attestations on `swapResponse` and `attestedRoot` do
+   * NOT cover `inputNullifiers` or `swapResponse.request_id`. `EcashWallet.importPreparedReceive`
+   * treats `inputNullifiers` as untrusted metadata and MUST confirm `SPENT`/`PRUNED` via quorum
+   * padded `/v1/checkstate` before marking any matching local wallet note `SPENT`.
+   */
   readonly inputNullifiers: string[];
   readonly note: EcashNote;
   readonly swapResponse: SwapResponse;
@@ -616,9 +631,17 @@ export interface PreparedReceiveReceipt {
 
 export interface ImportPreparedReceiveOptions {
   /**
-   * When `true`, additionally cross-checks the received output leaf against live federation
-   * guardians via subtree sync during unlock import (default: `false`, verifying full offline
-   * M-of-N ML-DSA-65 attestations + Merkle path against `receipt.attestedRoot`).
+   * Controls online guardian verification during unlock import:
+   * - `true`: additionally cross-checks the received output leaf against live federation guardians
+   *   via subtree sync AND verifies any matching local `inputNullifiers` via quorum padded
+   *   `/v1/checkstate` before marking them `SPENT`.
+   * - `undefined` (default): verifies the output note offline via M-of-N ML-DSA-65 attestations +
+   *   Merkle path (0 network calls when no local note matches `receipt.inputNullifiers`), and ONLY
+   *   queries quorum padded `/v1/checkstate` when `receipt.inputNullifiers` matches a local
+   *   non-spent note.
+   * - `false`: strictly offline import (0 network calls); never mutates existing local notes'
+   *   spent state from unauthenticated `receipt.inputNullifiers` (reconcile later via
+   *   `recoverPending()`).
    */
   verifyOnline?: boolean;
 }

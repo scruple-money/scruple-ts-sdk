@@ -58,6 +58,7 @@ import {
   AsyncMutex,
   DUST_FLOOR_GRAINS,
   TypedEventEmitter,
+  randomBytes,
   randomHex,
   type NetworkId,
 } from '../types/common.js';
@@ -110,6 +111,20 @@ export const MIN_HTLC_LOCKTIME_MARGIN_SECS = 300n;
 const MAX_NOTE_AMOUNT_EXCLUSIVE = 1n << 62n;
 const SUBTREE_SYNC_MAX_ATTEMPTS = 4;
 const MULTI_INPUT_ROOT_MAX_ATTEMPTS = 3;
+const HEX_32_RE = /^[0-9a-fA-F]{64}$/;
+const MAX_U32 = 0xffff_ffff;
+
+/** Uniform Fisher-Yates shuffle using CSPRNG bytes for SIP-0002 §8.5 query privacy. */
+function shuffleInPlace<T>(items: T[]): void {
+  for (let i = items.length - 1; i > 0; i--) {
+    const rand = randomBytes(4);
+    const r = new DataView(rand.buffer, rand.byteOffset, 4).getUint32(0, false);
+    const j = r % (i + 1);
+    const tmp = items[i]!;
+    items[i] = items[j]!;
+    items[j] = tmp;
+  }
+}
 
 export interface EcashWalletOptions {
   network: NetworkId;
@@ -1025,7 +1040,10 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
    *    cross-checking live guardians when `options.verifyOnline === true`).
    * 4. Monotonically advance `noteCounters[fedId:treeId] >= counter + 1`, retire `counter` from the
    *    prepared reservation pool, advance attested epochs strictly from verified ML-DSA-65 responses,
-   *    reconcile any matching local spent input nullifiers (self-receive), and deduplicate cleanly.
+   *    reconcile any matching local non-spent input nullifiers ONLY after quorum-agreed padded
+   *    `/v1/checkstate` confirms `SPENT` or `PRUNED` (never trusting unauthenticated
+   *    `receipt.inputNullifiers`, and skipping local spent mutation entirely when
+   *    `options.verifyOnline === false`), and deduplicate cleanly.
    *
    * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** The imported note's `secretHex` originated
    * in the prepared-receive store and remains its full bearer spend secret until the note is later
@@ -1045,14 +1063,25 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       if (
         !Number.isInteger(receipt.counter) ||
         receipt.counter < 0 ||
-        receipt.counter > 0xffff_ffff
+        receipt.counter > MAX_U32
       ) {
         throw new ScrupleError('INVALID_PREPARED_RECEIPT', 'Invalid receipt counter');
       }
-      if (!Array.isArray(receipt.inputNullifiers) || receipt.inputNullifiers.length === 0) {
+      if (
+        !Number.isInteger(receipt.inTreeId) ||
+        receipt.inTreeId < 0 ||
+        receipt.inTreeId > MAX_U32
+      ) {
+        throw new ScrupleError('INVALID_PREPARED_RECEIPT', 'Invalid receipt inTreeId');
+      }
+      if (
+        !Array.isArray(receipt.inputNullifiers) ||
+        receipt.inputNullifiers.length === 0 ||
+        !receipt.inputNullifiers.every((nf) => typeof nf === 'string' && HEX_32_RE.test(nf))
+      ) {
         throw new ScrupleError(
           'INVALID_PREPARED_RECEIPT',
-          'PreparedReceiveReceipt missing inputNullifiers',
+          'PreparedReceiveReceipt missing valid 32-byte hex inputNullifiers',
         );
       }
 
@@ -1113,6 +1142,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         receipt.inputNullifiers[0]!,
         prim.noteIdHex,
       );
+      if (receipt.swapResponse.request_id !== expectedRequestId) {
+        throw new AttestationError(
+          'Prepared receive receipt swapResponse.request_id does not match deterministic receive request_id',
+        );
+      }
       if (receipt.swapResponse.leaf_indices[0] !== rNote.leafIndex) {
         throw new AttestationError(
           'Prepared receive receipt note leafIndex does not match SwapResponse leaf_indices[0]',
@@ -1150,17 +1184,63 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         );
       }
 
-      if (options?.verifyOnline) {
+      if (options?.verifyOnline === true) {
         await this.verifyOutputLeafInclusions(fedId, rNote.treeId, [
           { leafIndex: rNote.leafIndex, commitmentHex: prim.commitmentHex },
         ]);
       }
 
-      // 4. Advance attested epoch monotonically ONLY from ML-DSA-65 verified responses.
+      // 4. Verify any local notes matching unauthenticated `receipt.inputNullifiers` BEFORE mutating
+      //    wallet state! Guardian ML-DSA-65 signatures do NOT cover `inputNullifiers` or
+      //    `swapResponse.request_id`, so we NEVER mark a local note SPENT without quorum-agreed
+      //    padded `/v1/checkstate` confirming `SPENT` or `PRUNED` (0 network calls when no local
+      //    note matches, and no mutation at all when `options?.verifyOnline === false`).
+      const claimedInputNfs = new Set(receipt.inputNullifiers.map((nf) => nf.toLowerCase()));
+      const outNfLower = prim.nullifierHex.toLowerCase();
+      const matchingLocalNotes = this.notes.filter((n) => {
+        if (n.federationId.toLowerCase() !== fedId) return false;
+        if (n.treeId !== receipt.inTreeId) return false;
+        if (n.state === 'SPENT') return false;
+        const nfLower = n.nullifierHex.toLowerCase();
+        return claimedInputNfs.has(nfLower) && nfLower !== outNfLower;
+      });
+
+      const confirmedSpentNfs = new Set<string>();
+      if (matchingLocalNotes.length > 0 && options?.verifyOnline !== false) {
+        const uniqueMatchingNfs = [
+          ...new Set(matchingLocalNotes.map((n) => n.nullifierHex.toLowerCase())),
+        ];
+        const taggedNfs: Array<{ nf: string; real: boolean }> = uniqueMatchingNfs.map((nf) => ({
+          nf,
+          real: true,
+        }));
+        while (taggedNfs.length % CHECKSTATE_PADDING_MULTIPLE !== 0) {
+          taggedNfs.push({ nf: randomHex(32), real: false });
+        }
+        shuffleInPlace(taggedNfs);
+        const client = this.makeClient(rec.gatewayUrls);
+        const check = await client.checkStateQuorum(
+          receipt.inTreeId,
+          taggedNfs.map((t) => t.nf),
+          readQuorumSize(rec.info),
+        );
+        if (check.states.length !== taggedNfs.length) {
+          throw new AttestationError('Mint /v1/checkstate response length mismatch');
+        }
+        for (let i = 0; i < taggedNfs.length; i++) {
+          if (!taggedNfs[i]!.real) continue;
+          const st = check.states[i];
+          if (st === 'SPENT' || st === 'PRUNED') {
+            confirmedSpentNfs.add(taggedNfs[i]!.nf);
+          }
+        }
+      }
+
+      // 5. Advance attested epoch monotonically ONLY from ML-DSA-65 verified responses.
       this.advanceAttestedEpoch(rec, receipt.swapResponse.epoch_id, receipt.swapResponse.epoch_timestamp);
       this.advanceAttestedEpoch(rec, receipt.attestedRoot.epoch_id, receipt.attestedRoot.epoch_timestamp);
 
-      // 5. Advance monotonic counter to >= counter + 1 and consume counter from reservation pool.
+      // 6. Advance monotonic counter to >= counter + 1 and consume counter from reservation pool.
       const key = `${fedId}:${rNote.treeId}`;
       const existingNext = this.noteCounters.get(key) ?? 0;
       if (receipt.counter + 1 > existingNext) {
@@ -1173,18 +1253,18 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         else this.preparedReservations.delete(key);
       }
 
-      // 6. Reconcile any local notes matching spent inputNullifiers (self-receive).
-      const spentInputNfs = new Set(receipt.inputNullifiers.map((nf) => nf.toLowerCase()));
-      for (const n of this.notes) {
-        const nfLower = n.nullifierHex.toLowerCase();
-        if (spentInputNfs.has(nfLower) && nfLower !== prim.nullifierHex.toLowerCase()) {
-          n.state = 'SPENT';
+      // 7. Mark matching local notes SPENT ONLY when confirmed SPENT/PRUNED by guardian quorum.
+      if (confirmedSpentNfs.size > 0) {
+        for (const n of matchingLocalNotes) {
+          if (confirmedSpentNfs.has(n.nullifierHex.toLowerCase())) {
+            n.state = 'SPENT';
+          }
         }
       }
 
-      // 7. Deduplicate cleanly (idempotent if imported twice).
+      // 8. Deduplicate cleanly (idempotent if imported twice).
       const existingNote = this.notes.find(
-        (n) => n.nullifierHex.toLowerCase() === prim.nullifierHex.toLowerCase(),
+        (n) => n.nullifierHex.toLowerCase() === outNfLower,
       );
       if (existingNote) {
         await this.save();

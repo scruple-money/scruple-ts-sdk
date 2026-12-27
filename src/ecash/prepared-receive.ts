@@ -29,6 +29,7 @@ import {
   blake3Hash,
   computeNotePrimitives,
   decodeEcashToken,
+  decryptRecoveryHint,
   encryptRecoveryHint,
   prepareAndProveSwap,
   verifyAndExtractSubtreePath,
@@ -52,13 +53,20 @@ import {
   type PreparedReceiveSecret,
   type RecoveryHintEnvelope,
 } from '../types/ecash.js';
-import { AttestationError, InsufficientFundsError, ScrupleError } from '../types/errors.js';
+import {
+  AttestationError,
+  InsufficientFundsError,
+  MintApiError,
+  MintErrorCode,
+  ScrupleError,
+} from '../types/errors.js';
 import { ScrupleMintClient } from './mint-client.js';
 
 const BEARER_LOCK_HASH_HEX = '0'.repeat(64);
 const SUBTREE_BUCKET_SIZE = 1024;
 const MAX_SWAP_INPUTS = 4;
 const CHECKSTATE_PADDING_MULTIPLE = 32;
+const RESTORE_PADDING_MULTIPLE = 64;
 const MAX_REASONABLE_SWAP_FEE_GRAINS = 100_000n;
 const MAX_NOTE_AMOUNT_EXCLUSIVE = 1n << 62n;
 const SUBTREE_SYNC_MAX_ATTEMPTS = 4;
@@ -70,6 +78,47 @@ const BIND_CONTEXT_SWAP_HEX = '01';
 const HEX_32_RE = /^[0-9a-fA-F]{64}$/;
 const HEX_16_RE = /^[0-9a-fA-F]{32}$/;
 const MAX_U32 = 0xffff_ffff;
+
+/**
+ * In-process per-`(StorageAdapter, storageKey)` serialization queue.
+ *
+ * Ensures concurrent in-process calls to `receiveWithPrepared` or multiple `PreparedReceiveVault`
+ * instances sharing the same `StorageAdapter` + `storageKey` serialize cleanly without racing on
+ * the same prepared counter.
+ */
+const storageKeyLocks = new WeakMap<StorageAdapter, Map<string, Promise<void>>>();
+
+async function withStorageLock<T>(
+  storage: StorageAdapter | undefined,
+  storageKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!storage) {
+    return fn();
+  }
+  let keyMap = storageKeyLocks.get(storage);
+  if (!keyMap) {
+    keyMap = new Map<string, Promise<void>>();
+    storageKeyLocks.set(storage, keyMap);
+  }
+  const prev = keyMap.get(storageKey) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => next);
+  keyMap.set(storageKey, tail);
+
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (keyMap.get(storageKey) === tail) {
+      keyMap.delete(storageKey);
+    }
+  }
+}
 
 export interface PreparedReceiveOptions {
   /** Optional durable storage adapter for persisting consumed secrets & pre-swap WAL entries. */
@@ -85,6 +134,20 @@ export interface PreparedReceiveOptions {
 export interface PreparedReceiveVaultOptions extends PreparedReceiveOptions {
   /** Required when using `PreparedReceiveVault.load()`. */
   storageKey?: string;
+}
+
+export interface AbandonPendingWalOptions {
+  /**
+   * When `true`, skips online quorum `/v1/checkstate` + `/v1/restore` verification and
+   * unconditionally clears the WAL entry (still keeping its counter in `consumedSlots` so it is
+   * never reused). Default: `false`.
+   */
+  force?: boolean;
+}
+
+/** Build the canonical `pendingWal` map key `${federationId}:${inTreeId}:${nf0Hex}`. */
+export function preparedWalKey(federationId: string, inTreeId: number, nf0Hex: string): string {
+  return `${federationId.trim().toLowerCase()}:${inTreeId}:${nf0Hex.trim().toLowerCase()}`;
 }
 
 function u32LeHex(value: number): string {
@@ -279,7 +342,10 @@ export function validatePreparedReceiveBundle(bundle: PreparedReceiveBundle): vo
         !HEX_32_RE.test(wal.bindDigestHex) ||
         !Array.isArray(wal.recoveryHints) ||
         !Array.isArray(wal.inputNullifiersHex) ||
-        wal.inputNullifiersHex.length === 0
+        wal.inputNullifiersHex.length === 0 ||
+        !wal.inputNullifiersHex.every((nf) => typeof nf === 'string' && HEX_32_RE.test(nf)) ||
+        (wal.tokenStr !== undefined &&
+          (typeof wal.tokenStr !== 'string' || wal.tokenStr.trim().length === 0))
       ) {
         throw new ScrupleError(
           'INVALID_PREPARED_BUNDLE',
@@ -416,6 +482,7 @@ export function deserializePreparedReceiveBundle(raw: string): PreparedReceiveBu
         bindDigestHex: typeof w.bindDigestHex === 'string' ? w.bindDigestHex.toLowerCase() : '',
         feeGrains: parseBigIntField(w.feeGrains, 'pendingWal.feeGrains'),
         outAmountGrains: parseBigIntField(w.outAmountGrains, 'pendingWal.outAmountGrains'),
+        ...(w.tokenStr !== undefined ? { tokenStr: w.tokenStr } : {}),
       };
     }
   }
@@ -622,13 +689,197 @@ async function verifyRefreshedPinnedFederation(
   }
 }
 
+function mergePreparedBundles(
+  current: PreparedReceiveBundle,
+  nextBundle: PreparedReceiveBundle,
+): PreparedReceiveBundle {
+  validatePreparedReceiveBundle(current);
+  validatePreparedReceiveBundle(nextBundle);
+  const currentFedId = current.federation.info.federation_id.toLowerCase();
+  const nextFedId = nextBundle.federation.info.federation_id.toLowerCase();
+  if (nextFedId !== currentFedId) {
+    throw new ScrupleError(
+      'FEDERATION_MISMATCH',
+      `Cannot update PreparedReceiveVault for ${currentFedId} with bundle for ${nextFedId}`,
+    );
+  }
+  const existingWal = current.pendingWal ?? {};
+  const mergedWal: Record<string, PendingPreparedReceiveWal> = { ...existingWal };
+  for (const [k, incomingWal] of Object.entries(nextBundle.pendingWal ?? {})) {
+    const prevWal = mergedWal[k];
+    mergedWal[k] =
+      prevWal?.tokenStr && !incomingWal.tokenStr
+        ? { ...incomingWal, tokenStr: prevWal.tokenStr }
+        : incomingWal;
+  }
+  const inFlightSlots = new Set(
+    Object.values(mergedWal).map((w) => `${w.outTreeId}:${w.counter}`),
+  );
+  const mergedConsumedSlots = new Set<string>([
+    ...(current.consumedSlots ?? []),
+    ...(nextBundle.consumedSlots ?? []),
+    ...inFlightSlots,
+  ]);
+  const filteredSecrets = nextBundle.secrets.filter(
+    (s) => !mergedConsumedSlots.has(`${s.treeId}:${s.counter}`),
+  );
+  const staleOverlap = filteredSecrets.length < nextBundle.secrets.length;
+  const effectiveUnspentGrains =
+    staleOverlap &&
+    current.federation.currentUnspentGrains > nextBundle.federation.currentUnspentGrains
+      ? current.federation.currentUnspentGrains
+      : nextBundle.federation.currentUnspentGrains;
+  const mergedEpochId = Math.max(
+    current.federation.lastAttestedEpochId,
+    nextBundle.federation.lastAttestedEpochId,
+  );
+  const mergedEpochTs = Math.max(
+    current.federation.lastAttestedEpochTimestamp,
+    nextBundle.federation.lastAttestedEpochTimestamp,
+  );
+
+  return cloneBundle({
+    version: 1,
+    federation: {
+      ...nextBundle.federation,
+      lastAttestedEpochId: mergedEpochId,
+      lastAttestedEpochTimestamp: mergedEpochTs,
+      currentUnspentGrains: effectiveUnspentGrains,
+    },
+    secrets: filteredSecrets,
+    ...(Object.keys(mergedWal).length > 0 ? { pendingWal: mergedWal } : {}),
+    ...(mergedConsumedSlots.size > 0
+      ? { consumedSlots: [...mergedConsumedSlots].sort() }
+      : {}),
+  });
+}
+
+interface WalChainVerification {
+  anyInputPending: boolean;
+  anyInputSpentOrPruned: boolean;
+  allInputsUnspent: boolean;
+  ourOutputCommitted: boolean;
+}
+
+/**
+ * Verify a pending WAL entry's input nullifiers via quorum-agreed padded `/v1/checkstate`
+ * (and, if any input is `SPENT`/`PRUNED`, verify via padded multi-guardian `/v1/restore`
+ * whether our own prepared output commitment was actually committed on the federation).
+ */
+async function verifyWalInputAndCommitmentState(
+  pinnedFed: PreparedFederationSnapshot,
+  walEntry: PendingPreparedReceiveWal,
+  networkOpts: { fetch?: typeof globalThis.fetch; timeoutMs?: number },
+): Promise<WalChainVerification> {
+  await verifyFederationInfo(pinnedFed.info);
+  const client = new ScrupleMintClient({
+    urls: pinnedFed.guardianUrls,
+    fetch: networkOpts.fetch,
+    timeoutMs: networkOpts.timeoutMs,
+  });
+  const quorum = readQuorumSize(pinnedFed.info);
+
+  const taggedNfs: Array<{ nf: string; inputIdx?: number }> = walEntry.inputNullifiersHex.map(
+    (nf, i) => ({ nf: nf.toLowerCase(), inputIdx: i }),
+  );
+  while (taggedNfs.length % CHECKSTATE_PADDING_MULTIPLE !== 0) {
+    taggedNfs.push({ nf: randomHex(32) });
+  }
+  shuffleInPlace(taggedNfs);
+
+  const check = await client.checkStateQuorum(
+    walEntry.inTreeId,
+    taggedNfs.map((t) => t.nf),
+    quorum,
+  );
+  if (check.states.length !== taggedNfs.length) {
+    throw new AttestationError('Mint /v1/checkstate response length mismatch');
+  }
+
+  let anyInputPending = false;
+  let anyInputSpentOrPruned = false;
+  let allInputsUnspent = true;
+  for (let i = 0; i < taggedNfs.length; i++) {
+    if (taggedNfs[i]!.inputIdx === undefined) continue;
+    const st = check.states[i];
+    if (st === 'PENDING') {
+      anyInputPending = true;
+      allInputsUnspent = false;
+    } else if (st === 'SPENT' || st === 'PRUNED') {
+      anyInputSpentOrPruned = true;
+      allInputsUnspent = false;
+    } else if (st !== 'UNSPENT') {
+      allInputsUnspent = false;
+    }
+  }
+
+  let ourOutputCommitted = false;
+  if (anyInputSpentOrPruned) {
+    if (walEntry.recoveryHints.length === 0) {
+      // Cannot prove via /v1/restore that our output wasn't committed; be conservative.
+      ourOutputCommitted = true;
+    } else {
+      const hintTags = walEntry.recoveryHints.map((h) => h.tag.toLowerCase());
+      while (hintTags.length % RESTORE_PADDING_MULTIPLE !== 0) {
+        hintTags.push(randomHex(16));
+      }
+      shuffleInPlace(hintTags);
+      const restoreResp = await client.restoreHintsMultiGuardian(hintTags, quorum);
+      const expectedHintsByTag = new Map(
+        walEntry.recoveryHints.map((h) => [h.tag.toLowerCase(), h.ciphertext.toLowerCase()]),
+      );
+      const expectedOutCm = walEntry.outCommitmentsHex[0]?.toLowerCase();
+      for (const h of restoreResp.hints) {
+        if (h.tree_id !== walEntry.outTreeId) continue;
+        const expectedCt = expectedHintsByTag.get(h.tag.toLowerCase());
+        if (!expectedCt) continue;
+        if (h.ciphertext.toLowerCase() === expectedCt) {
+          ourOutputCommitted = true;
+          break;
+        }
+        try {
+          const pt = await decryptRecoveryHint(walEntry.secretHex, h.ciphertext);
+          const prim = await computeNotePrimitives({
+            federationId: walEntry.federationId,
+            treeId: walEntry.outTreeId,
+            amountGrains: pt.amountGrains,
+            lockHashHex: pt.lockHashHex,
+            secretHex: walEntry.secretHex,
+          });
+          if (expectedOutCm && prim.commitmentHex.toLowerCase() === expectedOutCm) {
+            ourOutputCommitted = true;
+            break;
+          }
+        } catch {
+          // Ignore undecryptable tag collisions.
+        }
+      }
+    }
+  }
+
+  return {
+    anyInputPending,
+    anyInputSpentOrPruned,
+    allInputsUnspent,
+    ourOutputCommitted,
+  };
+}
+
 /**
  * Stateful, mutex-serialized seedless receiver for SIP-0002 §3.6 prepared receive secrets.
  *
  * Designed to live outside biometric/passphrase unlock boundaries (e.g., Android background
  * receiver, locked Chrome MV3 extension, or receive-only worker) backed by an optional
- * `StorageAdapter`. Ensures concurrent receives never reuse a prepared secret and persists
- * pre-swap WAL records BEFORE calling `POST /v1/swap`.
+ * `StorageAdapter`. Ensures concurrent in-process operations sharing the same `(storage,
+ * storageKey)` never reuse a prepared secret and persists pre-swap WAL records (including the
+ * incoming `tokenStr`) BEFORE calling `POST /v1/swap` so restarts can self-recover via
+ * `recoverPending()`.
+ *
+ * **Multi-tab / cross-process deployments:** In-process calls sharing the same `(storage,
+ * storageKey)` are automatically serialized via an in-process async mutex. Deployments that share
+ * persistent storage across multiple browser tabs, workers, or OS processes (e.g., `localStorage`
+ * or IndexedDB across tabs) MUST additionally coordinate access with an external lock (such as the
+ * Web Locks API `navigator.locks.request(...)` or a single shared service worker).
  *
  * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** Every stored `secretHex` remains the full
  * bearer spend secret of any note received into it even after verified import into the full
@@ -658,7 +909,9 @@ export class PreparedReceiveVault {
     options?: PreparedReceiveVaultOptions,
   ): Promise<PreparedReceiveVault> {
     const vault = new PreparedReceiveVault(bundle, options);
-    await vault.persist();
+    await withStorageLock(vault.storage, vault.storageKey, () =>
+      vault.mutex.run(() => vault.persist()),
+    );
     return vault;
   }
 
@@ -688,14 +941,35 @@ export class PreparedReceiveVault {
     return this.bundle.secrets.filter((s) => s.treeId === treeId).length;
   }
 
-  /** List active in-flight pre-swap WAL entries (for diagnostics or crash-retry inspection). */
+  /**
+   * List active in-flight pre-swap WAL entries (defensive copies, for diagnostics or recovery).
+   * Each entry's key in `bundle.pendingWal` (for `abandonPending`) is
+   * `preparedWalKey(entry.federationId, entry.inTreeId, entry.nf0Hex)`.
+   */
   listPendingWal(): PendingPreparedReceiveWal[] {
-    return Object.values(this.bundle.pendingWal ?? {});
+    return Object.values(cloneBundle(this.bundle).pendingWal ?? {});
   }
 
-  /** Redacted string summary (never exposes prepared secret bytes). */
+  /** Redacted string summary (never exposes prepared secret bytes or persisted bearer tokens). */
   toString(): string {
     return `PreparedReceiveVault(federationId=${this.getFederationId()}, remaining=${this.remainingCount()}, pendingWal=${this.listPendingWal().length})`;
+  }
+
+  private async runLocked<T>(fn: () => Promise<T>): Promise<T> {
+    return withStorageLock(this.storage, this.storageKey, () =>
+      this.mutex.run(async () => {
+        if (this.storage) {
+          const persisted = await this.storage.get(this.storageKey);
+          if (persisted) {
+            const loaded = deserializePreparedReceiveBundle(persisted);
+            if (loaded.federation.info.federation_id.toLowerCase() === this.getFederationId()) {
+              this.bundle = loaded;
+            }
+          }
+        }
+        return fn();
+      }),
+    );
   }
 
   /**
@@ -704,60 +978,8 @@ export class PreparedReceiveVault {
    * into the unused pool.
    */
   async updateBundle(nextBundle: PreparedReceiveBundle): Promise<void> {
-    await this.mutex.run(async () => {
-      validatePreparedReceiveBundle(nextBundle);
-      const nextFedId = nextBundle.federation.info.federation_id.toLowerCase();
-      if (nextFedId !== this.getFederationId()) {
-        throw new ScrupleError(
-          'FEDERATION_MISMATCH',
-          `Cannot update PreparedReceiveVault for ${this.getFederationId()} with bundle for ${nextFedId}`,
-        );
-      }
-      const existingWal = this.bundle.pendingWal ?? {};
-      const mergedWal: Record<string, PendingPreparedReceiveWal> = {
-        ...existingWal,
-        ...(nextBundle.pendingWal ?? {}),
-      };
-      const inFlightSlots = new Set(
-        Object.values(mergedWal).map((w) => `${w.outTreeId}:${w.counter}`),
-      );
-      const mergedConsumedSlots = new Set<string>([
-        ...(this.bundle.consumedSlots ?? []),
-        ...(nextBundle.consumedSlots ?? []),
-        ...inFlightSlots,
-      ]);
-      const filteredSecrets = nextBundle.secrets.filter(
-        (s) => !mergedConsumedSlots.has(`${s.treeId}:${s.counter}`),
-      );
-      const staleOverlap = filteredSecrets.length < nextBundle.secrets.length;
-      const effectiveUnspentGrains =
-        staleOverlap &&
-        this.bundle.federation.currentUnspentGrains > nextBundle.federation.currentUnspentGrains
-          ? this.bundle.federation.currentUnspentGrains
-          : nextBundle.federation.currentUnspentGrains;
-      const mergedEpochId = Math.max(
-        this.bundle.federation.lastAttestedEpochId,
-        nextBundle.federation.lastAttestedEpochId,
-      );
-      const mergedEpochTs = Math.max(
-        this.bundle.federation.lastAttestedEpochTimestamp,
-        nextBundle.federation.lastAttestedEpochTimestamp,
-      );
-
-      this.bundle = cloneBundle({
-        version: 1,
-        federation: {
-          ...nextBundle.federation,
-          lastAttestedEpochId: mergedEpochId,
-          lastAttestedEpochTimestamp: mergedEpochTs,
-          currentUnspentGrains: effectiveUnspentGrains,
-        },
-        secrets: filteredSecrets,
-        ...(Object.keys(mergedWal).length > 0 ? { pendingWal: mergedWal } : {}),
-        ...(mergedConsumedSlots.size > 0
-          ? { consumedSlots: [...mergedConsumedSlots].sort() }
-          : {}),
-      });
+    await this.runLocked(async () => {
+      this.bundle = mergePreparedBundles(this.bundle, nextBundle);
       await this.persist();
     });
   }
@@ -767,15 +989,32 @@ export class PreparedReceiveVault {
     await this.storage.set(this.storageKey, serializePreparedReceiveBundle(this.bundle));
   }
 
+  private removeWalEntryKeepingSlot(walKey: string, walEntry: PendingPreparedReceiveWal): void {
+    const remainingWal = { ...(this.bundle.pendingWal ?? {}) };
+    delete remainingWal[walKey];
+    const consumedSlotKey = `${walEntry.outTreeId}:${walEntry.counter}`;
+    const nextConsumedSlots = [
+      ...new Set([...(this.bundle.consumedSlots ?? []), consumedSlotKey]),
+    ].sort();
+    this.bundle = {
+      version: 1,
+      federation: this.bundle.federation,
+      secrets: this.bundle.secrets,
+      ...(Object.keys(remainingWal).length > 0 ? { pendingWal: remainingWal } : {}),
+      consumedSlots: nextConsumedSlots,
+    };
+  }
+
   /**
    * Execute seedless mandatory swap-on-receipt (`POST /v1/swap`) for an incoming plain bearer
    * `scashA...` token using the vault's pinned federation snapshot and next unused prepared secret.
    *
    * Enforces ALL six SIP-0002 §3.6 invariants, including single-use consumption + pre-swap WAL
-   * persistence before `POST /v1/swap` so crashes/dropped HTTP responses retry idempotently.
+   * persistence (including `tokenStr`) before `POST /v1/swap` so crashes/dropped HTTP responses
+   * retry idempotently via `receive(tokenStr)` or self-recover after restart via `recoverPending()`.
    */
   async receive(tokenStr: string): Promise<PreparedReceiveReceipt> {
-    return this.mutex.run(async () => {
+    return this.runLocked(async () => {
       const { receipt, nextBundle } = await executePreparedReceiveCore(
         tokenStr,
         this.bundle,
@@ -788,6 +1027,161 @@ export class PreparedReceiveVault {
       this.bundle = nextBundle;
       await this.persist();
       return receipt;
+    });
+  }
+
+  /**
+   * Self-recover all persisted in-flight pre-swap WAL entries after a crash or process restart
+   * WITHOUT requiring the caller to have retained the incoming `scashA...` token strings.
+   *
+   * For each pending WAL entry that persisted `tokenStr`:
+   * - Resumes the exact idempotent receive flow reusing its persisted `(counter, secretHex,
+   *   requestId, feeGrains, outAmountGrains, outCommitmentsHex, bindDigestHex, recoveryHints)`.
+   * - Clears completed entries and returns their verified `PreparedReceiveReceipt`s ready for
+   *   `EcashWallet.importPreparedReceive()`.
+   * - If the mint rejects the swap with HTTP 409 / code 4002 (nullifier already spent) AND quorum
+   *   padded `/v1/checkstate` + padded multi-guardian `/v1/restore` confirm the input was spent by
+   *   another party before our swap committed, clears the dead WAL entry (keeping its slot in
+   *   `consumedSlots` so the counter is never dangerously reused).
+   * - Legacy WAL entries lacking `tokenStr` are left intact so the caller can either pass the
+   *   original token to `receive(tokenStr)` or explicitly call `abandonPending(pendingKey)`.
+   * - Processes every entry independently so one stuck/failing entry never blocks recovery of
+   *   other healthy entries and never discards already-recovered receipts: failed entries remain
+   *   intact in `pendingWal` for subsequent retry (`listPendingWal()` / `recoverPending()`). If
+   *   at least one receipt was recovered, returns those receipts; if zero receipts were recovered
+   *   and an entry failed, rethrows the first error encountered.
+   */
+  async recoverPending(): Promise<PreparedReceiveReceipt[]> {
+    return this.runLocked(async () => {
+      const entries = Object.entries(this.bundle.pendingWal ?? {}).sort(([, a], [, b]) => {
+        if (a.createdAtUnix !== b.createdAtUnix) return a.createdAtUnix - b.createdAtUnix;
+        return a.counter - b.counter;
+      });
+      if (entries.length === 0) {
+        return [];
+      }
+
+      const recovered: PreparedReceiveReceipt[] = [];
+      let hasError = false;
+      let firstError: unknown;
+      const recordError = (err: unknown): void => {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      };
+      const networkOpts = { fetch: this.fetchImpl, timeoutMs: this.timeoutMs };
+
+      for (const [walKey, walEntry] of entries) {
+        if (!walEntry.tokenStr) {
+          // Legacy pre-tokenStr WAL record: cannot re-prove without tokenStr.
+          // Leave intact for explicit `receive(tokenStr)` or `abandonPending(walKey)`.
+          continue;
+        }
+        try {
+          const { receipt, nextBundle } = await executePreparedReceiveCore(
+            walEntry.tokenStr,
+            this.bundle,
+            async (updated) => {
+              this.bundle = updated;
+              await this.persist();
+            },
+            networkOpts,
+          );
+          this.bundle = nextBundle;
+          await this.persist();
+          recovered.push(receipt);
+        } catch (err) {
+          const isAlreadySpentError =
+            err instanceof MintApiError &&
+            (err.apiCode === MintErrorCode.NULLIFIER_ALREADY_SPENT ||
+              (err.httpStatus === 409 && err.apiCode !== MintErrorCode.NULLIFIER_PENDING));
+          if (!isAlreadySpentError) {
+            recordError(err);
+            continue;
+          }
+          // Verify via quorum /v1/checkstate + /v1/restore that another party spent the input
+          // BEFORE our swap committed (never drop a WAL entry whose own output actually committed).
+          try {
+            const verified = await verifyWalInputAndCommitmentState(
+              this.bundle.federation,
+              walEntry,
+              networkOpts,
+            );
+            if (verified.anyInputSpentOrPruned && !verified.ourOutputCommitted) {
+              this.removeWalEntryKeepingSlot(walKey, walEntry);
+              await this.persist();
+              continue;
+            }
+            recordError(err);
+          } catch (verifyErr) {
+            recordError(verifyErr);
+          }
+        }
+      }
+
+      if (recovered.length === 0 && hasError) {
+        throw firstError;
+      }
+
+      return recovered;
+    });
+  }
+
+  /**
+   * Explicitly abandon a pending pre-swap WAL entry (for example, a legacy tokenless entry or an
+   * entry whose input was spent by another party before commit).
+   *
+   * Unless `options.force === true`, verifies via quorum padded `/v1/checkstate` (and padded
+   * multi-guardian `/v1/restore` if an input nullifier is `SPENT`/`PRUNED`) that the swap has NOT
+   * committed and is NOT currently `PENDING` on the federation, preventing accidental abandonment
+   * of a committed receive. Always preserves `${wal.outTreeId}:${wal.counter}` in `consumedSlots`
+   * so the prepared counter is never dangerously reused.
+   *
+   * Returns `true` if a matching WAL entry was cleared, or `false` if `pendingKey` was not found.
+   */
+  async abandonPending(
+    pendingKey: string,
+    options?: AbandonPendingWalOptions,
+  ): Promise<boolean> {
+    return this.runLocked(async () => {
+      const normalized = pendingKey.trim().toLowerCase();
+      const pendingMap = this.bundle.pendingWal ?? {};
+      const matchedKey = Object.keys(pendingMap).find((k) => k.toLowerCase() === normalized);
+      if (!matchedKey) {
+        return false;
+      }
+      const walEntry = pendingMap[matchedKey]!;
+
+      if (options?.force !== true) {
+        const verified = await verifyWalInputAndCommitmentState(
+          this.bundle.federation,
+          walEntry,
+          { fetch: this.fetchImpl, timeoutMs: this.timeoutMs },
+        );
+        if (verified.anyInputPending) {
+          throw new ScrupleError(
+            'WAL_SWAP_IN_FLIGHT',
+            'Cannot abandon pending WAL entry while input nullifier is PENDING on the federation; retry recoverPending() or pass { force: true }',
+          );
+        }
+        if (verified.ourOutputCommitted) {
+          throw new ScrupleError(
+            'WAL_SWAP_ALREADY_COMMITTED',
+            'Cannot abandon pending WAL entry because the swap already committed on the federation; call recoverPending() (or restoreFromSeed() on the unlocked wallet) instead, or pass { force: true }',
+          );
+        }
+        if (!verified.allInputsUnspent && !verified.anyInputSpentOrPruned) {
+          throw new ScrupleError(
+            'WAL_STATE_UNVERIFIED',
+            'Could not verify safe abandonment of pending WAL entry; pass { force: true } to override',
+          );
+        }
+      }
+
+      this.removeWalEntryKeepingSlot(matchedKey, walEntry);
+      await this.persist();
+      return true;
     });
   }
 }
@@ -882,8 +1276,9 @@ async function executePreparedReceiveCore(
   );
   const inputNullifiers = inputPrims.map((p) => p.nullifierHex.toLowerCase());
   const nf0Hex = inputNullifiers[0]!;
-  const walKey = `${pinnedFedId}:${inTreeId}:${nf0Hex}`;
+  const walKey = preparedWalKey(pinnedFedId, inTreeId, nf0Hex);
   const activeTreeId = syncedInfo.trees.active_tree_id;
+  const trimmedTokenStr = tokenStr.trim();
 
   const epochFloor = {
     epochId: pinnedFed.lastAttestedEpochId,
@@ -931,7 +1326,17 @@ async function executePreparedReceiveCore(
       secretHex: existingWal.secretHex,
     });
     outNoteIdHex = existingPrim.noteIdHex;
-    walEntry = existingWal;
+    walEntry = existingWal.tokenStr ? existingWal : { ...existingWal, tokenStr: trimmedTokenStr };
+    if (!existingWal.tokenStr) {
+      bundle = {
+        ...bundle,
+        pendingWal: {
+          ...(bundle.pendingWal ?? {}),
+          [walKey]: walEntry,
+        },
+      };
+      await persistCheckpoint(bundle);
+    }
   } else {
     // Enforce per-federation soft balance cap BEFORE consuming a prepared slot (Invariant #4).
     if (pinnedFed.currentUnspentGrains + outAmount > pinnedFed.softBalanceCapGrains) {
@@ -1017,6 +1422,7 @@ async function executePreparedReceiveCore(
       bindDigestHex,
       recoveryHints: [recoveryHint],
       inputNullifiersHex: inputNullifiers,
+      tokenStr: trimmedTokenStr,
       createdAtUnix: Math.floor(Date.now() / 1000),
     };
 
@@ -1178,6 +1584,13 @@ async function executePreparedReceiveCore(
  * Works with ZERO access to `master_seed_64` or the BIP-39 mnemonic, and works identically for
  * both mnemonic-backed primary wallets and SIP-0003 sub-seed wallets.
  *
+ * **Concurrency & multi-tab / cross-process deployments:** Concurrent in-process calls sharing
+ * the same `(options.storage, storageKey)` are automatically serialized via an in-process async
+ * mutex so parallel calls consume distinct prepared counters without racing. Deployments sharing
+ * persistent storage across multiple browser tabs, workers, or OS processes (e.g., `localStorage`
+ * or IndexedDB across tabs) MUST additionally coordinate access with an external lock (such as the
+ * Web Locks API `navigator.locks.request(...)` or a single shared service worker).
+ *
  * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** The received note's `secretHex` was
  * pre-derived from the prepared receive store and remains its full bearer spend secret even
  * after verified import into the full wallet until that note is later spent or rotated.
@@ -1193,35 +1606,44 @@ export async function receiveWithPrepared(
   }
 
   validatePreparedReceiveBundle(bundleOrVault);
+  const storage = options?.storage;
   const storageKey =
     options?.storageKey ??
     `prepared-receive:${bundleOrVault.federation.info.federation_id.toLowerCase()}`;
 
-  // If durable storage already holds a persisted state for this federation, merge `bundleOrVault`
-  // via `updateBundle()` so BOTH crash-retries with a stale bundle (preserving `pendingWal`,
-  // `consumedSlots`, and monotonic epochs/caps) AND newly refilled bundles from
-  // `prepareReceiveSecrets()` work seamlessly.
-  let vault: PreparedReceiveVault;
-  if (options?.storage) {
-    const persisted = await options.storage.get(storageKey);
-    if (persisted) {
-      const loaded = deserializePreparedReceiveBundle(persisted);
-      if (
-        loaded.federation.info.federation_id.toLowerCase() ===
-        bundleOrVault.federation.info.federation_id.toLowerCase()
-      ) {
-        vault = new PreparedReceiveVault(loaded, { ...options, storageKey });
-        await vault.updateBundle(bundleOrVault);
-      } else {
-        vault = new PreparedReceiveVault(bundleOrVault, { ...options, storageKey });
-      }
-    } else {
-      vault = new PreparedReceiveVault(bundleOrVault, { ...options, storageKey });
-    }
-  } else {
-    vault = new PreparedReceiveVault(bundleOrVault, { ...options, storageKey });
-  }
+  return withStorageLock(storage, storageKey, async () => {
+    let workingBundle = cloneBundle(bundleOrVault);
 
-  const receipt = await vault.receive(tokenStr);
-  return { receipt, updatedBundle: vault.getBundle() };
+    // If durable storage already holds a persisted state for this federation, merge `bundleOrVault`
+    // via `mergePreparedBundles()` so BOTH crash-retries with a stale bundle (preserving
+    // `pendingWal`, `consumedSlots`, and monotonic epochs/caps) AND newly refilled bundles from
+    // `prepareReceiveSecrets()` work seamlessly.
+    if (storage) {
+      const persisted = await storage.get(storageKey);
+      if (persisted) {
+        const loaded = deserializePreparedReceiveBundle(persisted);
+        if (
+          loaded.federation.info.federation_id.toLowerCase() ===
+          bundleOrVault.federation.info.federation_id.toLowerCase()
+        ) {
+          workingBundle = mergePreparedBundles(loaded, bundleOrVault);
+          await storage.set(storageKey, serializePreparedReceiveBundle(workingBundle));
+        }
+      }
+    }
+
+    const persistBundle = async (updated: PreparedReceiveBundle): Promise<void> => {
+      if (!storage) return;
+      await storage.set(storageKey, serializePreparedReceiveBundle(updated));
+    };
+
+    const { receipt, nextBundle } = await executePreparedReceiveCore(
+      tokenStr,
+      workingBundle,
+      persistBundle,
+      { fetch: options?.fetch, timeoutMs: options?.timeoutMs },
+    );
+    await persistBundle(nextBundle);
+    return { receipt, updatedBundle: cloneBundle(nextBundle) };
+  });
 }

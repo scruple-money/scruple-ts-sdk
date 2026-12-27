@@ -24,9 +24,11 @@ export {
   computeSwapBindDigest,
   deriveReceiveRequestId,
   deserializePreparedReceiveBundle,
+  preparedWalKey,
   receiveWithPrepared,
   serializePreparedReceiveBundle,
   validatePreparedReceiveBundle,
+  type AbandonPendingWalOptions,
   type PreparedReceiveOptions,
   type PreparedReceiveVaultOptions,
 } from './prepared-receive.js';

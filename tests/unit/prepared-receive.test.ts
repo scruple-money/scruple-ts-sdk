@@ -24,11 +24,12 @@ import {
   computeSwapBindDigest,
   deriveReceiveRequestId,
   deserializePreparedReceiveBundle,
+  preparedWalKey,
   receiveWithPrepared,
   serializePreparedReceiveBundle,
 } from '../../src/ecash/prepared-receive.js';
 import { BEARER_LOCK_HASH_HEX, EcashWallet } from '../../src/ecash/wallet.js';
-import { MemoryStorageAdapter } from '../../src/storage/index.js';
+import { MemoryStorageAdapter, type StorageAdapter } from '../../src/storage/index.js';
 import {
   DEFAULT_SOFT_BALANCE_CAP_GRAINS,
   LOCK_TAG_HTLC,
@@ -94,11 +95,15 @@ async function startPreparedMockMint() {
     [];
   const mintQuotes = new Map<string, MintQuote>();
   const checkstateBatchSizes: number[] = [];
+  const restoreBatchSizes: number[] = [];
   const receivedSwapRequests: SwapRequest[] = [];
   let nextQuoteSeq = 1;
 
-  // Test hook: if true, process /v1/swap durably (spending nf0 & caching response) then abort HTTP socket!
+  // Test hooks:
+  // - dropNextSwapAfterCommit: process /v1/swap durably (spending nf0 & caching response) then return 503
+  // - dropNextSwapBeforeCommit: fail /v1/swap with 503 BEFORE committing any mint state
   let dropNextSwapAfterCommit = false;
+  let dropNextSwapBeforeCommit = false;
 
   function ensureTree(treeId: number): string[] {
     let arr = commitmentsByTree.get(treeId);
@@ -335,6 +340,11 @@ async function startPreparedMockMint() {
           const sreq = JSON.parse(body) as SwapRequest;
           receivedSwapRequests.push(sreq);
 
+          if (dropNextSwapBeforeCommit) {
+            dropNextSwapBeforeCommit = false;
+            return sendJson(503, { code: 5002, detail: 'simulated crash before BFT commit' });
+          }
+
           // SIP-0002 §6.3 idempotency cache keyed on (in_tree_id, nf0)
           const idemKey = `${sreq.in_tree_id}:${sreq.nullifiers[0]!.toLowerCase()}`;
           const cached = idempotencyCache.get(idemKey);
@@ -444,6 +454,7 @@ async function startPreparedMockMint() {
 
         if (req.method === 'POST' && url === '/v1/restore') {
           const parsed = JSON.parse(body) as { hint_tags: string[] };
+          restoreBatchSizes.push(parsed.hint_tags.length);
           const tagSet = new Set(parsed.hint_tags.map((t) => t.toLowerCase()));
           return sendJson(200, {
             hints: hintsStore.filter((h) => tagSet.has(h.tag.toLowerCase())),
@@ -522,7 +533,12 @@ async function startPreparedMockMint() {
     setDropNextSwapAfterCommit(flag: boolean) {
       dropNextSwapAfterCommit = flag;
     },
+    setDropNextSwapBeforeCommit(flag: boolean) {
+      dropNextSwapBeforeCommit = flag;
+    },
+    getActiveTreeId: () => activeTreeId,
     getCheckstateBatchSizes: () => [...checkstateBatchSizes],
+    getRestoreBatchSizes: () => [...restoreBatchSizes],
     getSwapRequests: () => [...receivedSwapRequests],
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
@@ -993,5 +1009,539 @@ describe('SIP-0002 Prepared Receive Secrets (Seedless Bearer Swap-on-Receipt, Is
     );
     expect(afterRefill.secrets.map((s) => s.counter)).toEqual([1, 2]);
     expect(afterRefill.consumedSlots).toEqual(['1:0']);
+  });
+
+  it('prevents forged receipt.inputNullifiers from marking unrelated spendable notes SPENT (online & offline), while reconciling genuine quorum-confirmed self-spends', async () => {
+    const fedId = mint.fedInfo.federation_id;
+    const treeId = mint.getActiveTreeId();
+
+    const { wallet } = await EcashWallet.create({ network: 'testnet' });
+    await wallet.joinFederation(mint.baseUrl, { softBalanceCapGrains: 1_000_000n });
+
+    // 1. Mint an unrelated spendable local note (200,000 grains) that MUST NOT be touched by forged receipts!
+    const q1 = await wallet.requestMintQuote(fedId, 200_000n);
+    const [unrelatedNote] = await wallet.claimMintQuote(fedId, q1.quote_id);
+    expect(unrelatedNote!.state).toBe('UNSPENT');
+    expect(wallet.getBalance(fedId)).toBe(200_000n);
+
+    // 2. Prepare 3 receive secrets and legitimately receive a third-party 50,000-grain token into counter 0.
+    const bundle = await wallet.prepareReceiveSecrets(fedId, 3);
+    const vault = new PreparedReceiveVault(bundle);
+
+    const thirdPartySecret = 'a1'.repeat(32);
+    const thirdPartyLeaf = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 50_000n,
+      secretHex: thirdPartySecret,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const thirdPartyToken = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [
+        {
+          treeId,
+          leafIndex: thirdPartyLeaf.leafIndex,
+          amount: 50_000n,
+          secretHex: thirdPartySecret,
+        },
+      ],
+    });
+    const genuineReceipt = await vault.receive(thirdPartyToken);
+
+    // Sanity checks: empty inputNullifiers and mismatched swapResponse.request_id MUST be rejected.
+    await expect(
+      wallet.importPreparedReceive({ ...genuineReceipt, inputNullifiers: [] }),
+    ).rejects.toMatchObject({ code: 'INVALID_PREPARED_RECEIPT' });
+
+    await expect(
+      wallet.importPreparedReceive({
+        ...genuineReceipt,
+        inputNullifiers: [unrelatedNote!.nullifierHex],
+        // Did NOT update swapResponse.request_id -> fails request_id check!
+      }),
+    ).rejects.toThrow(/request_id/i);
+
+    // 3. Full compromised-vault attack: forge inputNullifiers pointing to `unrelatedNote` AND
+    //    recompute unsigned `swapResponse.request_id` so ML-DSA-65 + Merkle + request_id all pass!
+    const forgedRequestId = await deriveReceiveRequestId(
+      unrelatedNote!.nullifierHex,
+      genuineReceipt.note.noteIdHex,
+    );
+    const forgedReceipt = {
+      ...genuineReceipt,
+      inTreeId: unrelatedNote!.treeId,
+      inputNullifiers: [unrelatedNote!.nullifierHex],
+      swapResponse: {
+        ...genuineReceipt.swapResponse,
+        request_id: forgedRequestId,
+      },
+    };
+
+    // 3a. Explicitly offline import (`verifyOnline: false`): 0 checkstate calls, unrelated note stays UNSPENT!
+    const checkstateBeforeOffline = mint.getCheckstateBatchSizes().length;
+    const offlineImported = await wallet.importPreparedReceive(forgedReceipt, {
+      verifyOnline: false,
+    });
+    expect(offlineImported.alreadyImported).toBe(false);
+    expect(mint.getCheckstateBatchSizes().length).toBe(checkstateBeforeOffline);
+    expect(
+      wallet.listNotes(fedId).find((n) => n.nullifierHex === unrelatedNote!.nullifierHex)?.state,
+    ).toBe('UNSPENT');
+    expect(wallet.getBalance(fedId)).toBe(249_999n); // 200,000 + 49,999
+
+    // 3b. Online import (default `verifyOnline: undefined` AND `verifyOnline: true`): queries padded
+    //     quorum `/v1/checkstate`, sees unrelatedNote is UNSPENT, and MUST leave it UNSPENT!
+    const checkstateBeforeOnline = mint.getCheckstateBatchSizes().length;
+    const onlineImported = await wallet.importPreparedReceive(forgedReceipt);
+    expect(onlineImported.alreadyImported).toBe(true);
+    const checkstateAfterOnline = mint.getCheckstateBatchSizes();
+    expect(checkstateAfterOnline.length).toBe(checkstateBeforeOnline + 1);
+    expect(checkstateAfterOnline[checkstateAfterOnline.length - 1]! % 32).toBe(0);
+    expect(
+      wallet.listNotes(fedId).find((n) => n.nullifierHex === unrelatedNote!.nullifierHex)?.state,
+    ).toBe('UNSPENT');
+    expect(wallet.getBalance(fedId)).toBe(249_999n);
+
+    // 3c. Third-party receipt matching NO local note makes ZERO `/v1/checkstate` calls by default!
+    const thirdPartySecret2 = 'a2'.repeat(32);
+    const thirdPartyLeaf2 = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 10_000n,
+      secretHex: thirdPartySecret2,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const thirdPartyToken2 = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [
+        {
+          treeId,
+          leafIndex: thirdPartyLeaf2.leafIndex,
+          amount: 10_000n,
+          secretHex: thirdPartySecret2,
+        },
+      ],
+    });
+    const receipt2 = await vault.receive(thirdPartyToken2);
+    const checkstateBeforeNonMatching = mint.getCheckstateBatchSizes().length;
+    await wallet.importPreparedReceive(receipt2);
+    expect(mint.getCheckstateBatchSizes().length).toBe(checkstateBeforeNonMatching);
+    expect(wallet.getBalance(fedId)).toBe(259_998n);
+
+    // 4. Genuine self-spend / reclaim: spend our own local `unrelatedNote` directly into our locked
+    //    prepared vault (so the mint marks `unrelatedNote.nullifierHex` SPENT!).
+    const selfSpendToken = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [
+        {
+          treeId: unrelatedNote!.treeId,
+          leafIndex: unrelatedNote!.leafIndex,
+          amount: unrelatedNote!.amount,
+          secretHex: unrelatedNote!.secretHex,
+        },
+      ],
+    });
+    const selfReceipt = await vault.receive(selfSpendToken);
+    expect(selfReceipt.inputNullifiers).toEqual([unrelatedNote!.nullifierHex]);
+
+    // Importing with default online reconciliation queries quorum `/v1/checkstate`, confirms SPENT,
+    // marks `unrelatedNote` SPENT, and credits the 199,999-grain swapped output cleanly!
+    const checkstateBeforeSelf = mint.getCheckstateBatchSizes().length;
+    const selfImported = await wallet.importPreparedReceive(selfReceipt);
+    expect(selfImported.alreadyImported).toBe(false);
+    expect(mint.getCheckstateBatchSizes().length).toBe(checkstateBeforeSelf + 1);
+    expect(
+      wallet.listNotes(fedId).find((n) => n.nullifierHex === unrelatedNote!.nullifierHex)?.state,
+    ).toBe('SPENT');
+    expect(wallet.getBalance(fedId)).toBe(259_997n); // 49,999 + 9,999 + 199,999 (no double-count!)
+  });
+
+  it('self-recovers pending WAL entries after restart without caller holding tokenStr (recoverPending) and supports safe abandonment (abandonPending)', async () => {
+    const fedId = mint.fedInfo.federation_id;
+    const treeId = mint.getActiveTreeId();
+
+    const { wallet } = await EcashWallet.create({ network: 'testnet' });
+    await wallet.joinFederation(mint.baseUrl, { softBalanceCapGrains: 1_000_000n });
+    const bundle = await wallet.prepareReceiveSecrets(fedId, 5);
+
+    const vaultStorage = new MemoryStorageAdapter();
+    const vaultKey = `recovery-vault:${fedId}`;
+    const vault = await PreparedReceiveVault.fromBundle(bundle, {
+      storage: vaultStorage,
+      storageKey: vaultKey,
+    });
+
+    // --- Scenario A: Crash RIGHT AFTER pre-swap WAL checkpoint BEFORE mint commits ---
+    const secretA = 'b1'.repeat(32);
+    const leafA = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 30_000n,
+      secretHex: secretA,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenA = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafA.leafIndex, amount: 30_000n, secretHex: secretA }],
+    });
+
+    mint.setDropNextSwapBeforeCommit(true);
+    await expect(vault.receive(tokenA)).rejects.toThrow();
+
+    // Verify WAL durably persisted `tokenStr`, and `toString()` redacts both secretHex and tokenStr!
+    expect(vault.listPendingWal()).toHaveLength(1);
+    expect(vault.listPendingWal()[0]!.tokenStr).toBe(tokenA);
+    expect(vault.toString()).not.toContain(tokenA);
+    expect(vault.toString()).not.toContain(vault.listPendingWal()[0]!.secretHex);
+
+    // Simulate full process restart: brand-new PreparedReceiveVault loaded from StorageAdapter WITHOUT `tokenA`!
+    const restartedA = await PreparedReceiveVault.load({
+      storage: vaultStorage,
+      storageKey: vaultKey,
+    });
+    expect(restartedA).not.toBeNull();
+    const recoveredA = await restartedA!.recoverPending();
+    expect(recoveredA).toHaveLength(1);
+    expect(recoveredA[0]!.counter).toBe(0);
+    expect(recoveredA[0]!.note.amount).toBe(29_999n);
+    expect(restartedA!.listPendingWal()).toHaveLength(0);
+    expect(restartedA!.remainingCount(treeId)).toBe(4);
+
+    // Recovered receipt imports cleanly into EcashWallet!
+    const impA = await wallet.importPreparedReceive(recoveredA[0]!);
+    expect(impA.alreadyImported).toBe(false);
+    expect(wallet.getBalance(fedId)).toBe(29_999n);
+
+    // --- Scenario B: Crash RIGHT AFTER BFT commit -> abandonPending refuses without force, recoverPending succeeds ---
+    const secretB = 'b2'.repeat(32);
+    const leafB = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 40_000n,
+      secretHex: secretB,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenB = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafB.leafIndex, amount: 40_000n, secretHex: secretB }],
+    });
+
+    mint.setDropNextSwapAfterCommit(true);
+    await expect(restartedA!.receive(tokenB)).rejects.toThrow();
+
+    const restartedB = await PreparedReceiveVault.load({
+      storage: vaultStorage,
+      storageKey: vaultKey,
+    });
+    expect(restartedB!.listPendingWal()).toHaveLength(1);
+    const walKeyB = preparedWalKey(fedId, treeId, leafB.nullifierHex);
+
+    // abandonPending MUST refuse to drop an already-committed swap without `{ force: true }`!
+    await expect(restartedB!.abandonPending(walKeyB)).rejects.toMatchObject({
+      code: 'WAL_SWAP_ALREADY_COMMITTED',
+    });
+    expect(restartedB!.listPendingWal()).toHaveLength(1);
+
+    // recoverPending() replays the idempotent swap WITHOUT passing `tokenB`, clears WAL, returns receipt!
+    const recoveredB = await restartedB!.recoverPending();
+    expect(recoveredB).toHaveLength(1);
+    expect(recoveredB[0]!.counter).toBe(1);
+    expect(recoveredB[0]!.note.amount).toBe(39_999n);
+    expect(restartedB!.listPendingWal()).toHaveLength(0);
+    await wallet.importPreparedReceive(recoveredB[0]!);
+    expect(wallet.getBalance(fedId)).toBe(69_998n);
+
+    // --- Scenario C: Crash before commit + ANOTHER party spends input first -> recoverPending clears dead WAL ---
+    const secretC = 'b3'.repeat(32);
+    const leafC = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 25_000n,
+      secretHex: secretC,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenC = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafC.leafIndex, amount: 25_000n, secretHex: secretC }],
+    });
+
+    mint.setDropNextSwapBeforeCommit(true);
+    await expect(restartedB!.receive(tokenC)).rejects.toThrow();
+    expect(restartedB!.listPendingWal()).toHaveLength(1);
+
+    // Another party spends leafC before our recovery runs!
+    mint.markSpent(treeId, leafC.nullifierHex);
+
+    const restartedC = await PreparedReceiveVault.load({
+      storage: vaultStorage,
+      storageKey: vaultKey,
+    });
+    const restoreBeforeC = mint.getRestoreBatchSizes().length;
+    const recoveredC = await restartedC!.recoverPending();
+    expect(recoveredC).toEqual([]);
+    expect(restartedC!.listPendingWal()).toHaveLength(0);
+    // Verify padded /v1/restore was queried (multiple of 64) and slot 2 remains in consumedSlots!
+    const restoreSizes = mint.getRestoreBatchSizes();
+    expect(restoreSizes.length).toBeGreaterThan(restoreBeforeC);
+    expect(restoreSizes[restoreSizes.length - 1]! % 64).toBe(0);
+    expect(restartedC!.getBundle().consumedSlots).toContain(`${treeId}:2`);
+
+    // --- Scenario D: Legacy WAL fixture without `tokenStr` + explicit `abandonPending()` ---
+    const secretD = 'b4'.repeat(32);
+    const leafD = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 20_000n,
+      secretHex: secretD,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenD = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafD.leafIndex, amount: 20_000n, secretHex: secretD }],
+    });
+
+    mint.setDropNextSwapBeforeCommit(true);
+    await expect(restartedC!.receive(tokenD)).rejects.toThrow();
+    const walKeyD = preparedWalKey(fedId, treeId, leafD.nullifierHex);
+
+    // Strip `tokenStr` directly from persisted JSON to simulate a legacy pre-tokenStr WAL record
+    const rawJson = JSON.parse((await vaultStorage.get(vaultKey))!) as {
+      pendingWal: Record<string, Record<string, unknown>>;
+    };
+    delete rawJson.pendingWal[walKeyD]!.tokenStr;
+    await vaultStorage.set(vaultKey, JSON.stringify(rawJson));
+
+    // Legacy bundle deserializes cleanly without `tokenStr`; `recoverPending()` skips it cleanly
+    const restartedD = await PreparedReceiveVault.load({
+      storage: vaultStorage,
+      storageKey: vaultKey,
+    });
+    expect(restartedD!.listPendingWal()).toHaveLength(1);
+    expect(restartedD!.listPendingWal()[0]!.tokenStr).toBeUndefined();
+    expect(await restartedD!.recoverPending()).toEqual([]);
+    expect(restartedD!.listPendingWal()).toHaveLength(1);
+
+    // Unknown pendingKey returns false
+    expect(await restartedD!.abandonPending(preparedWalKey(fedId, treeId, '00'.repeat(32)))).toBe(
+      false,
+    );
+
+    // Input is still UNSPENT on mint -> abandonPending() verifies via quorum /v1/checkstate and clears WAL!
+    expect(await restartedD!.abandonPending(walKeyD)).toBe(true);
+    expect(restartedD!.listPendingWal()).toHaveLength(0);
+    expect(restartedD!.getBundle().consumedSlots).toContain(`${treeId}:3`);
+
+    // Refreshing with the original bundle MUST NEVER resurrect abandoned counter 3!
+    await restartedD!.updateBundle(bundle);
+    expect(restartedD!.getBundle().secrets.map((s) => s.counter)).toEqual([4]);
+
+    // --- Scenario E: `abandonPending(key, { force: true })` overrides committed check while keeping slot consumed ---
+    const secretE = 'b5'.repeat(32);
+    const leafE = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 15_000n,
+      secretHex: secretE,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenE = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafE.leafIndex, amount: 15_000n, secretHex: secretE }],
+    });
+    mint.setDropNextSwapAfterCommit(true);
+    await expect(restartedD!.receive(tokenE)).rejects.toThrow();
+    const walKeyE = preparedWalKey(fedId, treeId, leafE.nullifierHex);
+    expect(await restartedD!.abandonPending(walKeyE, { force: true })).toBe(true);
+    expect(restartedD!.listPendingWal()).toHaveLength(0);
+    expect(restartedD!.getBundle().consumedSlots).toContain(`${treeId}:4`);
+
+    // --- Scenario F: Multi-entry partial failure in recoverPending() MUST NOT drop succeeded receipts ---
+    const bundleF = await wallet.prepareReceiveSecrets(fedId, 2);
+    const storageF = new MemoryStorageAdapter();
+    const keyF = `partial-recovery:${fedId}`;
+    const vaultF = await PreparedReceiveVault.fromBundle(bundleF, {
+      storage: storageF,
+      storageKey: keyF,
+    });
+
+    const secretF1 = 'b6'.repeat(32);
+    const leafF1 = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 12_000n,
+      secretHex: secretF1,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenF1 = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafF1.leafIndex, amount: 12_000n, secretHex: secretF1 }],
+    });
+
+    const secretF2 = 'b7'.repeat(32);
+    const leafF2 = await mint.injectNoteLeaf({
+      treeId,
+      amountGrains: 18_000n,
+      secretHex: secretF2,
+      lockHashHex: BEARER_LOCK_HASH_HEX,
+    });
+    const tokenF2 = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [{ treeId, leafIndex: leafF2.leafIndex, amount: 18_000n, secretHex: secretF2 }],
+    });
+
+    // Crash both receives before commit so 2 pending WAL entries are persisted simultaneously.
+    mint.setDropNextSwapBeforeCommit(true);
+    await expect(vaultF.receive(tokenF1)).rejects.toThrow();
+    mint.setDropNextSwapBeforeCommit(true);
+    await expect(vaultF.receive(tokenF2)).rejects.toThrow();
+    expect(vaultF.listPendingWal()).toHaveLength(2);
+
+    // Custom fetch: let the 1st POST /v1/swap succeed, fail the 2nd POST /v1/swap with HTTP 503!
+    let swapCalls = 0;
+    const failSecondSwapFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/v1/swap') && init?.method === 'POST') {
+        swapCalls++;
+        if (swapCalls === 2) {
+          return new Response(JSON.stringify({ code: 5001, detail: 'transient 2nd entry error' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return globalThis.fetch(input, init);
+    };
+
+    const partialVault = await PreparedReceiveVault.load({
+      storage: storageF,
+      storageKey: keyF,
+      fetch: failSecondSwapFetch,
+    });
+    const partialReceipts = await partialVault!.recoverPending();
+    // Entry 1's receipt MUST be returned (NOT lost!), while entry 2 stays in pendingWal for retry!
+    expect(partialReceipts).toHaveLength(1);
+    expect(partialReceipts[0]!.note.amount).toBe(11_999n);
+    expect(partialVault!.listPendingWal()).toHaveLength(1);
+    expect(partialVault!.listPendingWal()[0]!.nf0Hex).toBe(leafF2.nullifierHex);
+
+    // When ALL remaining entries fail (0 recovered), recoverPending() MUST rethrow the error and keep WAL intact!
+    const failRemainingSwapFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/v1/swap') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ code: 5001, detail: 'still failing' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return globalThis.fetch(input, init);
+    };
+    const failingVault = await PreparedReceiveVault.load({
+      storage: storageF,
+      storageKey: keyF,
+      fetch: failRemainingSwapFetch,
+    });
+    await expect(failingVault!.recoverPending()).rejects.toThrow();
+    expect(failingVault!.listPendingWal()).toHaveLength(1);
+
+    // Retry with healthy network recovers entry 2 cleanly and both receipts import into EcashWallet!
+    const finalVault = await PreparedReceiveVault.load({
+      storage: storageF,
+      storageKey: keyF,
+    });
+    const remainingReceipts = await finalVault!.recoverPending();
+    expect(remainingReceipts).toHaveLength(1);
+    expect(remainingReceipts[0]!.note.amount).toBe(17_999n);
+    expect(finalVault!.listPendingWal()).toHaveLength(0);
+
+    for (const rcpt of [...partialReceipts, ...remainingReceipts]) {
+      const imp = await wallet.importPreparedReceive(rcpt);
+      expect(imp.alreadyImported).toBe(false);
+    }
+    expect(wallet.getBalance(fedId)).toBe(99_996n); // 69,998 + 11,999 + 17,999
+  });
+
+  it('serializes concurrent in-process receiveWithPrepared calls sharing a StorageAdapter with zero counter collision', async () => {
+    const fedId = mint.fedInfo.federation_id;
+    const treeId = mint.getActiveTreeId();
+
+    const { wallet } = await EcashWallet.create({ network: 'testnet' });
+    await wallet.joinFederation(mint.baseUrl, { softBalanceCapGrains: 1_000_000n });
+    const bundle = await wallet.prepareReceiveSecrets(fedId, 4);
+
+    // Wrap MemoryStorageAdapter with an explicit async delay to widen any race window!
+    const innerStorage = new MemoryStorageAdapter();
+    const delayedStorage: StorageAdapter = {
+      async get(key: string) {
+        await new Promise((r) => setTimeout(r, 15));
+        return innerStorage.get(key);
+      },
+      async set(key: string, value: string) {
+        await new Promise((r) => setTimeout(r, 15));
+        return innerStorage.set(key, value);
+      },
+      async delete(key: string) {
+        return innerStorage.delete(key);
+      },
+    };
+
+    const makeBearerToken = async (secretFill: string, amount: bigint) => {
+      const secretHex = secretFill.repeat(32);
+      const leaf = await mint.injectNoteLeaf({
+        treeId,
+        amountGrains: amount,
+        secretHex,
+        lockHashHex: BEARER_LOCK_HASH_HEX,
+      });
+      return encodeEcashToken({
+        federationId: fedId,
+        gatewayUrl: mint.baseUrl,
+        notes: [{ treeId, leafIndex: leaf.leafIndex, amount, secretHex }],
+      });
+    };
+
+    const [tok1, tok2, tok3, tok4] = await Promise.all([
+      makeBearerToken('c1', 20_000n),
+      makeBearerToken('c2', 30_000n),
+      makeBearerToken('c3', 40_000n),
+      makeBearerToken('c4', 50_000n),
+    ]);
+
+    // 1. Fire two parallel standalone `receiveWithPrepared` calls sharing the SAME StorageAdapter + bundle!
+    const [res1, res2] = await Promise.all([
+      receiveWithPrepared(tok1, bundle, { storage: delayedStorage }),
+      receiveWithPrepared(tok2, bundle, { storage: delayedStorage }),
+    ]);
+
+    const standaloneCounters = [res1.receipt.counter, res2.receipt.counter].sort((a, b) => a - b);
+    expect(standaloneCounters).toEqual([0, 1]);
+
+    // Persisted bundle in storage MUST reflect BOTH receives accurately!
+    const afterStandalone = deserializePreparedReceiveBundle(
+      (await innerStorage.get(`prepared-receive:${fedId}`))!,
+    );
+    expect(afterStandalone.secrets.map((s) => s.counter)).toEqual([2, 3]);
+    expect(afterStandalone.consumedSlots).toEqual([`${treeId}:0`, `${treeId}:1`]);
+    expect(afterStandalone.federation.currentUnspentGrains).toBe(49_998n); // 19,999 + 29,999
+
+    // 2. Also fire two parallel receives across TWO separate PreparedReceiveVault instances sharing the same storage!
+    const storageKey = `prepared-receive:${fedId}`;
+    const [vaultA, vaultB] = await Promise.all([
+      PreparedReceiveVault.load({ storage: delayedStorage, storageKey }),
+      PreparedReceiveVault.load({ storage: delayedStorage, storageKey }),
+    ]);
+    const [r3, r4] = await Promise.all([vaultA!.receive(tok3), vaultB!.receive(tok4)]);
+    const vaultCounters = [r3.counter, r4.counter].sort((a, b) => a - b);
+    expect(vaultCounters).toEqual([2, 3]);
+
+    // All 4 receipts verify & import cleanly into EcashWallet with zero counter overlap!
+    for (const rcpt of [res1.receipt, res2.receipt, r3, r4]) {
+      const imp = await wallet.importPreparedReceive(rcpt);
+      expect(imp.alreadyImported).toBe(false);
+    }
+    expect(wallet.getBalance(fedId)).toBe(139_996n); // (20+30+40+50)*1000 - 4*1
+    expect(wallet.listPreparedReservations(fedId)).toEqual([]);
   });
 });
