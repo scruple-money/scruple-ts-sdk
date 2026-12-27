@@ -22,6 +22,7 @@
 import {
   computeContextSecret,
   computeHtlcDigest,
+  computeHtlcSha256Digest,
   computeNotePrimitives,
   decodeEcashToken,
   decryptRecoveryHint,
@@ -56,23 +57,29 @@ import {
   randomHex,
   type NetworkId,
 } from '../types/common.js';
-import type {
-  DecodedToken,
-  EcashFederationBalance,
-  EcashNote,
-  FederationInfo,
-  HtlcInvoice,
-  HtlcSecretRecord,
-  LockDescriptor,
-  MeltQuote,
-  MeltResponse,
-  MeltSpeed,
-  MintOutputSpec,
-  MintQuote,
-  PendingMeltRecord,
-  PendingMintQuoteRecord,
-  ReceiveEcashResult,
-  SendEcashResult,
+import {
+  LOCK_TAG_HTLC,
+  LOCK_TAG_HTLC_SHA256,
+  federationSupportsLockTag,
+  getSupportedLockTags,
+  lockDescriptorTag,
+  type DecodedToken,
+  type EcashFederationBalance,
+  type EcashNote,
+  type FederationInfo,
+  type HtlcHashType,
+  type HtlcInvoice,
+  type HtlcSecretRecord,
+  type LockDescriptor,
+  type MeltQuote,
+  type MeltResponse,
+  type MeltSpeed,
+  type MintOutputSpec,
+  type MintQuote,
+  type PendingMeltRecord,
+  type PendingMintQuoteRecord,
+  type ReceiveEcashResult,
+  type SendEcashResult,
 } from '../types/ecash.js';
 import { AttestationError, InsufficientFundsError, ScrupleError } from '../types/errors.js';
 import { ScrupleMintClient } from './mint-client.js';
@@ -405,25 +412,38 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
 
       // Verify active Merkle root attestation immediately so we never trust unverified /v1/info timestamps!
       const fedClient = this.makeClient(rec.gatewayUrls);
-      const rootResp = await fedClient.getMerkleRoot(info.trees.active_tree_id);
-      await verifyMerkleRootAttestation(info, rootResp, {
-        minEpochId: rec.attestedEpochId,
-        minEpochTimestamp: rec.attestedEpochTimestamp,
+      const effectiveInfo =
+        rec.gatewayUrls.length > 1
+          ? await fedClient.getInfoQuorum(readQuorumSize(info))
+          : info;
+      if (effectiveInfo !== info) {
+        if (effectiveInfo.federation_id.toLowerCase() !== fedId) {
+          throw new AttestationError(
+            `Quorum /v1/info returned mismatched federation_id ${effectiveInfo.federation_id} (expected ${fedId})`,
+          );
+        }
+        await this.validateAndStoreFederation(effectiveInfo, gatewayUrl);
+      }
+      const verifiedRec = this.requireFederation(fedId);
+      const rootResp = await fedClient.getMerkleRoot(effectiveInfo.trees.active_tree_id);
+      await verifyMerkleRootAttestation(effectiveInfo, rootResp, {
+        minEpochId: verifiedRec.attestedEpochId,
+        minEpochTimestamp: verifiedRec.attestedEpochTimestamp,
       });
-      this.advanceAttestedEpoch(rec, rootResp.epoch_id, rootResp.epoch_timestamp);
+      this.advanceAttestedEpoch(verifiedRec, rootResp.epoch_id, rootResp.epoch_timestamp);
 
       await this.save();
-      this.emit('federation:joined', info);
-      return info;
+      this.emit('federation:joined', effectiveInfo);
+      return effectiveInfo;
     });
   }
 
-  /** Refresh federation metadata and verify its active Merkle root ML-DSA-65 attestation. */
+  /** Refresh federation metadata (via multi-guardian quorum when available) and verify its active Merkle root ML-DSA-65 attestation. */
   async syncFederation(federationId: string): Promise<FederationInfo> {
     return this.mutex.run(async () => {
       const rec = this.requireFederation(federationId);
       const client = this.makeClient(rec.gatewayUrls);
-      const info = await client.getInfo();
+      const info = await client.getInfoQuorum(readQuorumSize(rec.info));
       if (info.federation_id.toLowerCase() !== federationId.toLowerCase()) {
         throw new AttestationError(
           `Gateway returned mismatched federation_id ${info.federation_id} (expected ${federationId})`,
@@ -440,6 +460,30 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       await this.save();
       return info;
     });
+  }
+
+  /**
+   * Return whether the joined federation advertises support for conditional lock wire `tag`
+   * (`LOCK_TAG_P2PK = 0x01`, `LOCK_TAG_HTLC = 0x02`, `LOCK_TAG_HTLC_SHA256 = 0x03`).
+   */
+  supportsLockTag(federationId: string, tag: number): boolean {
+    const rec = this.requireFederation(federationId);
+    return federationSupportsLockTag(rec.info, tag);
+  }
+
+  private assertFederationSupportsLockTag(
+    federationId: string,
+    info: FederationInfo,
+    tag: number,
+    action: string = 'refusing to lock funds',
+  ): void {
+    if (!federationSupportsLockTag(info, tag)) {
+      const supported = getSupportedLockTags(info);
+      throw new ScrupleError(
+        'UNSUPPORTED_LOCK_TAG',
+        `Federation ${federationId} does not advertise support for lock tag 0x${tag.toString(16).padStart(2, '0')} (supported: [${supported.join(', ')}]); ${action}`,
+      );
+    }
   }
 
   private async validateAndStoreFederation(info: FederationInfo, seedUrl: string): Promise<void> {
@@ -1234,6 +1278,13 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         throw new ScrupleError('INVALID_AMOUNT', 'Send amount must be in 1..2^62-1 grains');
       }
       const rec = this.requireFederation(federationId);
+      const trimmedLockDesc = params.lockDescHex?.trim();
+      if (trimmedLockDesc && trimmedLockDesc.length >= 2) {
+        const tag = Number.parseInt(trimmedLockDesc.slice(0, 2), 16);
+        if (!Number.isNaN(tag)) {
+          this.assertFederationSupportsLockTag(federationId, rec.info, tag);
+        }
+      }
       const fee = BigInt(rec.info.fees.swap_fee_grains);
       const { treeId, selected } = this.selectUnspentBearerNotes(federationId, amountGrains + fee);
       const totalIn = selected.reduce((acc, n) => acc + n.amount, 0n);
@@ -1332,6 +1383,9 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   ): Promise<ReceiveEcashResult> {
     const decoded = await decodeEcashToken(tokenStr);
     const fedId = decoded.federationId.toLowerCase();
+    const hasLockedNotes = decoded.notes.some(
+      (n) => Boolean(n.lock) || Boolean(n.lockDescHex && n.lockDescHex.trim().length >= 2),
+    );
 
     if (!this.federations.has(fedId)) {
       if (options?.autoJoinFederation !== true) {
@@ -1341,10 +1395,32 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         );
       }
       await this.joinFederation(decoded.gatewayUrl, { expectedFederationId: fedId });
+    } else if (hasLockedNotes) {
+      await this.syncFederation(fedId);
     }
 
     return this.mutex.run(async () => {
       const rec = this.requireFederation(fedId);
+      for (const n of decoded.notes) {
+        if (n.lock) {
+          this.assertFederationSupportsLockTag(
+            fedId,
+            rec.info,
+            lockDescriptorTag(n.lock),
+            'refusing to receive/spend locked token',
+          );
+        } else if (n.lockDescHex && n.lockDescHex.trim().length >= 2) {
+          const tag = Number.parseInt(n.lockDescHex.trim().slice(0, 2), 16);
+          if (!Number.isNaN(tag)) {
+            this.assertFederationSupportsLockTag(
+              fedId,
+              rec.info,
+              tag,
+              'refusing to receive/spend locked token',
+            );
+          }
+        }
+      }
       const client = this.makeClient(rec.gatewayUrls);
       const fee = BigInt(rec.info.fees.swap_fee_grains);
       const userKp = await this.getUserLockKeypair();
@@ -1409,10 +1485,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
                       lockDescHex: n.lockDescHex,
                       signerSecretKeyHex: userKp.secretKeyHex,
                     };
-              } else {
+              } else if (n.lock.kind === 'htlc' || n.lock.kind === 'htlc_sha256') {
+                const isSha256 = n.lock.kind === 'htlc_sha256';
                 if (options?.refund) {
                   lockAuth = {
-                    mode: 'htlcrefund',
+                    mode: isSha256 ? 'htlcsha256refund' : 'htlcrefund',
                     lockDescHex: n.lockDescHex,
                     signerSecretKeyHex: userKp.secretKeyHex,
                   };
@@ -1427,7 +1504,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
                     );
                   }
                   lockAuth = {
-                    mode: 'htlcclaim',
+                    mode: isSha256 ? 'htlcsha256claim' : 'htlcclaim',
                     lockDescHex: n.lockDescHex,
                     preimageHex,
                     signerSecretKeyHex: userKp.secretKeyHex,
@@ -1965,20 +2042,39 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     });
   }
 
-  // ---- Post-Quantum BLAKE3 + SQIsign HTLCs (M4 Hardened) ----
+  // ---- Post-Quantum BLAKE3 (0x02) & Lightning SHA-256 (0x03) HTLCs (M4 Hardened) ----
 
-  /** Create an HTLC invoice and atomically persist the secret preimage keyed by `htlcDigestHex` (M4). */
+  /**
+   * Create an HTLC invoice and atomically persist the secret preimage keyed by `htlcDigestHex` (M4).
+   * Pass `{ hashType: 'sha256' }` (or use `createHtlcSha256Invoice`) for a Lightning-compatible
+   * SHA-256 HTLC (`0x03`, plain `SHA256(preimage_32)`).
+   *
+   * Rejects immediately if the federation's known capabilities do not advertise support for the
+   * required lock tag (absent/empty `supported_lock_tags` => `[1, 2]` only).
+   */
   async createHtlcInvoice(
     federationId: string,
     amountGrains: bigint,
+    options?: { hashType?: HtlcHashType },
   ): Promise<{ invoice: HtlcInvoice; preimageHex: string }> {
     return this.mutex.run(async () => {
       if (amountGrains <= 0n || amountGrains >= MAX_NOTE_AMOUNT_EXCLUSIVE) {
         throw new ScrupleError('INVALID_AMOUNT', 'HTLC invoice amount must be in 1..2^62-1 grains');
       }
-      this.requireFederation(federationId);
+      const rec = this.requireFederation(federationId);
+      const hashType: HtlcHashType = options?.hashType ?? 'blake3';
+      const requiredTag = hashType === 'sha256' ? LOCK_TAG_HTLC_SHA256 : LOCK_TAG_HTLC;
+      this.assertFederationSupportsLockTag(
+        federationId,
+        rec.info,
+        requiredTag,
+        'refusing to create HTLC invoice',
+      );
       const preimageHex = randomHex(32);
-      const htlcDigestHex = await computeHtlcDigest(preimageHex);
+      const htlcDigestHex =
+        hashType === 'sha256'
+          ? await computeHtlcSha256Digest(preimageHex)
+          : await computeHtlcDigest(preimageHex);
       const receiverPkHex = await this.getLockPubkeyHex();
 
       this.htlcSecrets.set(htlcDigestHex.toLowerCase(), {
@@ -1987,6 +2083,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         preimageHex,
         amountGrains,
         createdAtUnix: Math.floor(Date.now() / 1000),
+        hashType,
       });
       await this.save();
 
@@ -1996,10 +2093,19 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           amountGrains,
           htlcDigestHex,
           receiverPkHex,
+          hashType,
         },
         preimageHex,
       };
     });
+  }
+
+  /** Create a Lightning-compatible SHA-256 HTLC invoice (`0x03`) and persist its 32-byte preimage. */
+  async createHtlcSha256Invoice(
+    federationId: string,
+    amountGrains: bigint,
+  ): Promise<{ invoice: HtlcInvoice; preimageHex: string }> {
+    return this.createHtlcInvoice(federationId, amountGrains, { hashType: 'sha256' });
   }
 
   /** Retrieve a previously persisted HTLC preimage by its `htlcDigestHex`. */
@@ -2008,7 +2114,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   }
 
   /**
-   * Create an HTLC-locked note using a strictly ML-DSA-65 root-attested `epoch_timestamp` (M4).
+   * Create an HTLC-locked note (`0x02` BLAKE3 by default, or `0x03` SHA-256 when `options.hashType === 'sha256'`)
+   * using a strictly ML-DSA-65 root-attested `epoch_timestamp` (M4).
+   *
+   * Refuses to lock funds if the federation's fresh `/v1/info` does not advertise support for the
+   * required lock tag (absent/empty `supported_lock_tags` => `[1, 2]` only).
    */
   async createHtlcNote(
     federationId: string,
@@ -2016,7 +2126,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     htlcDigestHex: string,
     receiverPkHex: string,
     locktimeSecsFromNow: bigint,
-    options?: { memo?: string },
+    options?: { memo?: string; hashType?: HtlcHashType },
   ): Promise<{ send: SendEcashResult; locktime: bigint; lockHashHex: string }> {
     if (amountGrains <= 0n || amountGrains >= MAX_NOTE_AMOUNT_EXCLUSIVE) {
       throw new ScrupleError('INVALID_AMOUNT', 'HTLC note amount must be in 1..2^62-1 grains');
@@ -2025,9 +2135,13 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       throw new ScrupleError('INVALID_LOCKTIME', 'HTLC locktimeSecsFromNow must be > 0');
     }
 
-    // M4: Refresh root-attested epoch timestamp before computing absolute locktime!
+    const hashType: HtlcHashType = options?.hashType ?? 'blake3';
+    const requiredTag = hashType === 'sha256' ? LOCK_TAG_HTLC_SHA256 : LOCK_TAG_HTLC;
+
+    // M4: Refresh quorum /v1/info & root-attested epoch timestamp before checking capabilities or computing locktime!
     await this.syncFederation(federationId);
     const rec = this.requireFederation(federationId);
+    this.assertFederationSupportsLockTag(federationId, rec.info, requiredTag);
     if (rec.attestedEpochTimestamp <= 0) {
       throw new AttestationError(
         `Federation ${federationId} has no ML-DSA-65 root-attested epoch_timestamp`,
@@ -2041,13 +2155,22 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     }
 
     const userKp = await this.getUserLockKeypair();
-    const lock: LockDescriptor = {
-      kind: 'htlc',
-      htlcDigestHex,
-      receiverPkHex,
-      locktime,
-      refundPkHex: userKp.pubkeyHex,
-    };
+    const lock: LockDescriptor =
+      hashType === 'sha256'
+        ? {
+            kind: 'htlc_sha256',
+            htlcDigestHex,
+            receiverPkHex,
+            locktime,
+            refundPkHex: userKp.pubkeyHex,
+          }
+        : {
+            kind: 'htlc',
+            htlcDigestHex,
+            receiverPkHex,
+            locktime,
+            refundPkHex: userKp.pubkeyHex,
+          };
     const encoded = await encodeLockDescriptor(lock);
     const send = await this.sendLockedInternal(federationId, amountGrains, {
       lockHashHex: encoded.lockHashHex,
@@ -2058,8 +2181,37 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   }
 
   /**
-   * Verify an incoming HTLC token's lock terms, ML-DSA-65 attested locktime safety margin (M4),
-   * Merkle inclusion proof, and quorum `UNSPENT` state before forwarding a cross-federation leg.
+   * Create a Lightning-compatible SHA-256 HTLC note (`0x03`, `htlc_sha256`) locked to
+   * `paymentHashHex = SHA256(preimage_32)`.
+   *
+   * Refuses to lock funds if the federation's fresh `/v1/info` does not advertise lock tag `3`.
+   */
+  async createHtlcSha256Note(
+    federationId: string,
+    amountGrains: bigint,
+    paymentHashHex: string,
+    receiverPkHex: string,
+    locktimeSecsFromNow: bigint,
+    options?: { memo?: string },
+  ): Promise<{ send: SendEcashResult; locktime: bigint; lockHashHex: string }> {
+    return this.createHtlcNote(
+      federationId,
+      amountGrains,
+      paymentHashHex,
+      receiverPkHex,
+      locktimeSecsFromNow,
+      { ...options, hashType: 'sha256' },
+    );
+  }
+
+  /**
+   * Verify an incoming HTLC token (`0x02` BLAKE3 or `0x03` SHA-256) lock terms, federation
+   * lock-tag capability support, ML-DSA-65 attested locktime safety margin (M4), Merkle inclusion
+   * proof, and quorum `UNSPENT` state before forwarding a cross-federation or Lightning swap leg.
+   *
+   * When `params.expectedHashType` is omitted, it strictly defaults to `'blake3'` (`0x02`) so
+   * callers expecting BLAKE3 HTLCs never silently accept an unclaimable `0x03` (`htlc_sha256`)
+   * token. Callers expecting a SHA-256 HTLC MUST explicitly pass `expectedHashType: 'sha256'`.
    */
   async verifyIncomingHtlc(
     tokenStr: string,
@@ -2069,6 +2221,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       minAmountGrains: bigint;
       outgoingLocktimeSecs: bigint;
       minMarginSecs?: bigint;
+      expectedHashType?: HtlcHashType;
     },
   ): Promise<DecodedToken> {
     const decoded = await decodeEcashToken(tokenStr);
@@ -2081,17 +2234,26 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       throw new ScrupleError('INVALID_HTLC', 'HTLC note amount below expected minimum');
     }
     const myPk = await this.getLockPubkeyHex();
+    const expectedHashType: HtlcHashType = params.expectedHashType ?? 'blake3';
+    const expectedKind = expectedHashType === 'sha256' ? 'htlc_sha256' : 'htlc';
     if (
       !note.lock ||
-      note.lock.kind !== 'htlc' ||
+      (note.lock.kind !== 'htlc' && note.lock.kind !== 'htlc_sha256') ||
+      note.lock.kind !== expectedKind ||
       note.lock.htlcDigestHex.toLowerCase() !== params.expectedHtlcDigestHex.toLowerCase() ||
       note.lock.receiverPkHex.toLowerCase() !== myPk.toLowerCase()
     ) {
       throw new ScrupleError('INVALID_HTLC', 'HTLC lock descriptor does not match expected terms');
     }
 
-    await this.syncFederation(fedId);
+    const info = await this.syncFederation(fedId);
     const rec = this.requireFederation(fedId);
+    this.assertFederationSupportsLockTag(
+      fedId,
+      info,
+      lockDescriptorTag(note.lock),
+      'incoming HTLC cannot be claimed',
+    );
     verifyHtlcLocktimeMargin(
       note.lock.locktime,
       BigInt(rec.attestedEpochTimestamp),

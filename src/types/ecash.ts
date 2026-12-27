@@ -1,5 +1,12 @@
 import type { NetworkId } from './common.js';
 
+/** Conditional lock descriptor wire tags (SIP-0002 §6.1). */
+export const LOCK_TAG_P2PK = 0x01;
+export const LOCK_TAG_HTLC = 0x02;
+export const LOCK_TAG_HTLC_SHA256 = 0x03;
+
+export type HtlcHashType = 'blake3' | 'sha256';
+
 export type CustodyMode = 'federated_xsl2_tiered' | 'single_node_dev';
 export type FederationStatus = 'ACTIVE' | 'MIGRATING';
 export type TreeState = 'ACTIVE' | 'RETIRED' | 'PRUNED';
@@ -99,6 +106,38 @@ export interface FederationInfo {
   epoch_id: number;
   epoch_timestamp: number;
   bft_epoch_seq?: number | null;
+  /**
+   * Supported conditional lock descriptor wire tags (SIP-0002 §6.1).
+   * Absent or empty on older mints, which implicitly support `[1, 2]` (`p2pk`, `htlc`) only.
+   */
+  supported_lock_tags?: number[];
+}
+
+/**
+ * Return the canonical sorted list of conditional lock tags advertised by a federation.
+ * Absent or empty `supported_lock_tags` normalizes to `[LOCK_TAG_P2PK, LOCK_TAG_HTLC]` (`[1, 2]`).
+ */
+export function getSupportedLockTags(info: Pick<FederationInfo, 'supported_lock_tags'>): number[] {
+  if (!info.supported_lock_tags || info.supported_lock_tags.length === 0) {
+    return [LOCK_TAG_P2PK, LOCK_TAG_HTLC];
+  }
+  return [...new Set(info.supported_lock_tags)].sort((a, b) => a - b);
+}
+
+/**
+ * Return whether a federation advertises support for conditional lock wire `tag`
+ * (`LOCK_TAG_P2PK = 0x01`, `LOCK_TAG_HTLC = 0x02`, `LOCK_TAG_HTLC_SHA256 = 0x03`).
+ *
+ * Older mints that omit `supported_lock_tags` (or return `[]`) implicitly support `[1, 2]` only.
+ */
+export function federationSupportsLockTag(
+  info: Pick<FederationInfo, 'supported_lock_tags'>,
+  tag: number,
+): boolean {
+  if (!info.supported_lock_tags || info.supported_lock_tags.length === 0) {
+    return tag === LOCK_TAG_P2PK || tag === LOCK_TAG_HTLC;
+  }
+  return info.supported_lock_tags.includes(tag);
 }
 
 export interface MerkleRootResponse {
@@ -178,6 +217,42 @@ export interface MintResponse {
   guardian_sigs: GuardianSignature[];
 }
 
+export type WireLockDescriptor =
+  | {
+      type: 'p2pk';
+      receiver_pk: string;
+      locktime: number;
+      refund_pk: string;
+    }
+  | {
+      type: 'htlc';
+      htlc_digest: string;
+      receiver_pk: string;
+      locktime: number;
+      refund_pk: string;
+    }
+  | {
+      type: 'htlc_sha256';
+      htlc_digest: string;
+      receiver_pk: string;
+      locktime: number;
+      refund_pk: string;
+    };
+
+export type WireLockWitness =
+  | { type: 'p2pk'; path: 'receiver'; sig: string }
+  | { type: 'p2pk'; path: 'refund'; sig: string }
+  | { type: 'htlc'; path: 'claim'; preimage: string; sig: string }
+  | { type: 'htlc'; path: 'refund'; sig: string }
+  | { type: 'htlc_sha256'; path: 'claim'; preimage: string; sig: string }
+  | { type: 'htlc_sha256'; path: 'refund'; sig: string };
+
+export interface LockAuthorization {
+  input_index: number;
+  descriptor: WireLockDescriptor;
+  witness: WireLockWitness;
+}
+
 export interface SwapRequest {
   request_id: string;
   in_tree_id: number;
@@ -189,7 +264,7 @@ export interface SwapRequest {
   fee: number;
   bind_digest: string;
   stark_proof_b64: string;
-  lock_witnesses: unknown[];
+  lock_witnesses: LockAuthorization[];
   recovery_hints: RecoveryHintEnvelope[];
 }
 
@@ -231,7 +306,7 @@ export interface MeltRequest {
   fee: number;
   bind_digest: string;
   stark_proof_b64: string;
-  lock_witnesses: unknown[];
+  lock_witnesses: LockAuthorization[];
   refund_note_id?: string | null;
   refund_lock_hash?: string | null;
   recovery_hints: RecoveryHintEnvelope[];
@@ -281,7 +356,26 @@ export type LockDescriptor =
       receiverPkHex: string;
       locktime: bigint;
       refundPkHex: string;
+    }
+  | {
+      kind: 'htlc_sha256';
+      htlcDigestHex: string;
+      receiverPkHex: string;
+      locktime: bigint;
+      refundPkHex: string;
     };
+
+/** Return the SIP-0002 wire tag byte (`0x01`, `0x02`, or `0x03`) for a `LockDescriptor`. */
+export function lockDescriptorTag(lock: LockDescriptor): number {
+  switch (lock.kind) {
+    case 'p2pk':
+      return LOCK_TAG_P2PK;
+    case 'htlc':
+      return LOCK_TAG_HTLC;
+    case 'htlc_sha256':
+      return LOCK_TAG_HTLC_SHA256;
+  }
+}
 
 export interface TokenNote {
   treeId: number;
@@ -369,6 +463,8 @@ export interface HtlcSecretRecord {
   preimageHex: string;
   amountGrains: bigint;
   createdAtUnix: number;
+  /** Hash algorithm for `htlcDigestHex` (`'blake3'` when omitted for legacy records). */
+  hashType?: HtlcHashType;
 }
 
 export interface EcashFederationBalance {
@@ -388,6 +484,8 @@ export interface HtlcInvoice {
   amountGrains: bigint;
   htlcDigestHex: string;
   receiverPkHex: string;
+  /** Hash algorithm for `htlcDigestHex` (`'blake3'` for tag `0x02`, `'sha256'` for tag `0x03`). */
+  hashType?: HtlcHashType;
 }
 
 export interface SendEcashResult {

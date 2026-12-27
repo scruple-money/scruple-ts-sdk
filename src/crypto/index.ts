@@ -7,7 +7,7 @@
  *   signing, FSS-RBF `TxBump` with shrink proofs, and `WalletFileEnvelope` v1 encryption.
  * - SIP-0002 eCash: ML-DSA-65 guardian quorum attestation verification, 1,024-leaf privacy
  *   subtree Merkle path reconstruction, HD note secrets & ChaCha20-Poly1305 recovery hints,
- *   P2PK & BLAKE3 HTLC locks, `scashA...` bearer tokens, and Winterfell FRI STARK proving/verifying.
+ *   P2PK, BLAKE3 HTLC (0x02) & SHA-256 HTLC (0x03) locks, `scashA...` bearer tokens, and Winterfell FRI STARK proving/verifying.
  */
 
 import { initScrupleCrypto, isScrupleCryptoInitialized, type WasmInitSource } from './wasm-loader.js';
@@ -900,6 +900,15 @@ export async function computeHtlcDigest(preimageHex: string): Promise<string> {
   return wrapError(() => w.ecash_compute_htlc_digest_js(preimageHex));
 }
 
+/**
+ * Compute a Lightning-compatible SHA-256 HTLC digest: `SHA256(preimage_32)`.
+ * Matches BOLT-11 / Bitcoin `OP_SHA256` payment hashes (no domain tag).
+ */
+export async function computeHtlcSha256Digest(preimageHex: string): Promise<string> {
+  const w = await initScrupleCrypto();
+  return wrapError(() => w.ecash_compute_htlc_sha256_digest_js(preimageHex));
+}
+
 export async function computeContextSecret(
   contextHashHex: string,
   noteIndex: number,
@@ -917,6 +926,13 @@ type RawLockDto =
       receiver_pk_hex: string;
       locktime: string;
       refund_pk_hex: string;
+    }
+  | {
+      kind: 'htlc_sha256';
+      htlc_digest_hex: string;
+      receiver_pk_hex: string;
+      locktime: string;
+      refund_pk_hex: string;
     };
 
 function lockToRaw(lock: LockDescriptor): RawLockDto {
@@ -929,7 +945,7 @@ function lockToRaw(lock: LockDescriptor): RawLockDto {
     };
   }
   return {
-    kind: 'htlc',
+    kind: lock.kind,
     htlc_digest_hex: lock.htlcDigestHex,
     receiver_pk_hex: lock.receiverPkHex,
     locktime: lock.locktime.toString(),
@@ -947,7 +963,7 @@ function rawToLock(raw: RawLockDto): LockDescriptor {
     };
   }
   return {
-    kind: 'htlc',
+    kind: raw.kind,
     htlcDigestHex: raw.htlc_digest_hex,
     receiverPkHex: raw.receiver_pk_hex,
     locktime: BigInt(raw.locktime),
@@ -1067,7 +1083,14 @@ export type InputLockAuthInput =
   | { mode: 'p2pkclaim'; lockDescHex: string; signerSecretKeyHex: string }
   | { mode: 'p2pkrefund'; lockDescHex: string; signerSecretKeyHex: string }
   | { mode: 'htlcclaim'; lockDescHex: string; preimageHex: string; signerSecretKeyHex: string }
-  | { mode: 'htlcrefund'; lockDescHex: string; signerSecretKeyHex: string };
+  | { mode: 'htlcrefund'; lockDescHex: string; signerSecretKeyHex: string }
+  | {
+      mode: 'htlcsha256claim';
+      lockDescHex: string;
+      preimageHex: string;
+      signerSecretKeyHex: string;
+    }
+  | { mode: 'htlcsha256refund'; lockDescHex: string; signerSecretKeyHex: string };
 
 export interface ProveInputNote {
   amount: bigint;
@@ -1109,8 +1132,23 @@ function mapLockAuth(a?: InputLockAuthInput) {
       signer_secret_key_hex: a.signerSecretKeyHex,
     };
   }
+  if (a.mode === 'htlcrefund') {
+    return {
+      mode: 'htlcrefund',
+      lock_desc_hex: a.lockDescHex,
+      signer_secret_key_hex: a.signerSecretKeyHex,
+    };
+  }
+  if (a.mode === 'htlcsha256claim') {
+    return {
+      mode: 'htlcsha256claim',
+      lock_desc_hex: a.lockDescHex,
+      preimage_hex: a.preimageHex,
+      signer_secret_key_hex: a.signerSecretKeyHex,
+    };
+  }
   return {
-    mode: 'htlcrefund',
+    mode: 'htlcsha256refund',
     lock_desc_hex: a.lockDescHex,
     signer_secret_key_hex: a.signerSecretKeyHex,
   };
