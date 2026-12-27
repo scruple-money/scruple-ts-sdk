@@ -14,7 +14,7 @@ use base64::Engine;
 use bip39::{Language, Mnemonic};
 use scruple_cash_core::{
     address_hash_from_pubkey, blake3_domain, blake3_hash, compute_commitment,
-    compute_context_secret, compute_federation_id, compute_htlc_digest,
+    compute_context_secret, compute_federation_id, compute_htlc_digest, compute_htlc_sha256_digest,
     compute_melt_bind_digest_with_refund, compute_mint_claim_digest,
     compute_mint_quote_attestation_digest_for, compute_note_id, compute_nullifier,
     compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint, derive_child_seed,
@@ -23,10 +23,10 @@ use scruple_cash_core::{
     generate_keypair_from_seed, generate_mnemonic_24, mnemonic_to_master_seed,
     multisig_address_hash, parse_address, parse_address_with_network, parse_mnemonic_24,
     sign_message, verify_merkle_path, verify_signature, CompactNote, FederationInfo, Hash32,
-    HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltRequest,
-    MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintResponse, Network,
-    P2pkLock, P2pkWitness, RecoveryHintEnvelope, SwapRequest, SwapResponse, TokenV1,
-    BEARER_LOCK_HASH, MLDSA65_BFT_CONTEXT, PK_LEN, SIG_LEN, TOKEN_VERSION_V1, TREE_DEPTH,
+    HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness,
+    MeltRequest, MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote,
+    MintResponse, Network, P2pkLock, P2pkWitness, RecoveryHintEnvelope, SwapRequest, SwapResponse,
+    TokenV1, BEARER_LOCK_HASH, MLDSA65_BFT_CONTEXT, PK_LEN, SIG_LEN, TOKEN_VERSION_V1, TREE_DEPTH,
 };
 use scruple_cash_zk::{
     prove_swap_melt, verify_swap_melt, InputNoteWitness, OutputNoteWitness, StarkProofBytes,
@@ -1130,6 +1130,12 @@ pub fn ecash_compute_htlc_digest_js(preimage_hex: &str) -> Result<String, JsValu
 }
 
 #[wasm_bindgen]
+pub fn ecash_compute_htlc_sha256_digest_js(preimage_hex: &str) -> Result<String, JsValue> {
+    let preimage = decode_hex_fixed::<32>(preimage_hex, "preimage").map_err(js_err)?;
+    Ok(hex::encode(compute_htlc_sha256_digest(&preimage)))
+}
+
+#[wasm_bindgen]
 pub fn ecash_compute_context_secret_js(
     context_hash_hex: &str,
     note_index: u32,
@@ -1140,8 +1146,8 @@ pub fn ecash_compute_context_secret_js(
     Ok(hex::encode(compute_context_secret(&ctx, note_index, &salt)))
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 enum LockDescriptorDto {
     P2pk {
         receiver_pk_hex: String,
@@ -1149,6 +1155,12 @@ enum LockDescriptorDto {
         refund_pk_hex: String,
     },
     Htlc {
+        htlc_digest_hex: String,
+        receiver_pk_hex: String,
+        locktime: String,
+        refund_pk_hex: String,
+    },
+    HtlcSha256 {
         htlc_digest_hex: String,
         receiver_pk_hex: String,
         locktime: String,
@@ -1178,6 +1190,17 @@ fn dto_to_lock_desc(dto: LockDescriptorDto) -> Result<LockDescriptor, String> {
             locktime: parse_u64_str(&locktime, "locktime")?,
             refund_pk: decode_hex_fixed::<PK_LEN>(&refund_pk_hex, "refund_pk")?,
         })),
+        LockDescriptorDto::HtlcSha256 {
+            htlc_digest_hex,
+            receiver_pk_hex,
+            locktime,
+            refund_pk_hex,
+        } => Ok(LockDescriptor::HtlcSha256(HtlcSha256Lock {
+            htlc_digest: decode_hex_fixed::<32>(&htlc_digest_hex, "htlc_digest")?,
+            receiver_pk: decode_hex_fixed::<PK_LEN>(&receiver_pk_hex, "receiver_pk")?,
+            locktime: parse_u64_str(&locktime, "locktime")?,
+            refund_pk: decode_hex_fixed::<PK_LEN>(&refund_pk_hex, "refund_pk")?,
+        })),
     }
 }
 
@@ -1189,6 +1212,12 @@ fn lock_desc_to_dto(desc: &LockDescriptor) -> LockDescriptorDto {
             refund_pk_hex: hex::encode(p.refund_pk),
         },
         LockDescriptor::Htlc(h) => LockDescriptorDto::Htlc {
+            htlc_digest_hex: hex::encode(h.htlc_digest),
+            receiver_pk_hex: hex::encode(h.receiver_pk),
+            locktime: h.locktime.to_string(),
+            refund_pk_hex: hex::encode(h.refund_pk),
+        },
+        LockDescriptor::HtlcSha256(h) => LockDescriptorDto::HtlcSha256 {
             htlc_digest_hex: hex::encode(h.htlc_digest),
             receiver_pk_hex: hex::encode(h.receiver_pk),
             locktime: h.locktime.to_string(),
@@ -1365,6 +1394,17 @@ enum InputLockAuthSpec {
         signer_secret_key_hex: String,
     },
     HtlcRefund {
+        lock_desc_hex: String,
+        signer_secret_key_hex: String,
+    },
+    #[serde(alias = "htlc_sha256_claim")]
+    HtlcSha256Claim {
+        lock_desc_hex: String,
+        preimage_hex: String,
+        signer_secret_key_hex: String,
+    },
+    #[serde(alias = "htlc_sha256_refund")]
+    HtlcSha256Refund {
         lock_desc_hex: String,
         signer_secret_key_hex: String,
     },
@@ -1651,6 +1691,75 @@ fn build_witness_and_lock_auths(
                     witness: LockWitness::Htlc(HtlcWitness::Refund { sig }),
                 });
             }
+            InputLockAuthSpec::HtlcSha256Claim {
+                lock_desc_hex,
+                preimage_hex,
+                signer_secret_key_hex,
+            } => {
+                let descriptor = LockDescriptor::from_bytes(
+                    &hex::decode(lock_desc_hex.trim()).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                if descriptor.lock_hash() != expected_lock_hash {
+                    return Err(format!(
+                        "input {input_index} lock descriptor hash does not match input lock_hash"
+                    ));
+                }
+                let LockDescriptor::HtlcSha256(ref htlc) = descriptor else {
+                    return Err(format!(
+                        "input {input_index} HtlcSha256Claim mode requires a SHA-256 HTLC lock descriptor"
+                    ));
+                };
+                let preimage = decode_hex_fixed::<32>(&preimage_hex, "preimage")?;
+                if compute_htlc_sha256_digest(&preimage) != htlc.htlc_digest {
+                    return Err(format!(
+                        "input {input_index} SHA-256 HTLC preimage does not match descriptor htlc_digest"
+                    ));
+                }
+                let sk = hex::decode(signer_secret_key_hex.trim()).map_err(|e| e.to_string())?;
+                let sig = sign_message(&sk, &spend_digest).map_err(|e| e.to_string())?;
+                verify_signature(&htlc.receiver_pk, &spend_digest, &sig).map_err(|_| {
+                    format!(
+                        "input {input_index} signer secret key does not match SHA-256 HTLC receiver_pk"
+                    )
+                })?;
+                lock_witnesses.push(LockAuthorization {
+                    input_index,
+                    descriptor,
+                    witness: LockWitness::HtlcSha256(HtlcWitness::Claim { preimage, sig }),
+                });
+            }
+            InputLockAuthSpec::HtlcSha256Refund {
+                lock_desc_hex,
+                signer_secret_key_hex,
+            } => {
+                let descriptor = LockDescriptor::from_bytes(
+                    &hex::decode(lock_desc_hex.trim()).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                if descriptor.lock_hash() != expected_lock_hash {
+                    return Err(format!(
+                        "input {input_index} lock descriptor hash does not match input lock_hash"
+                    ));
+                }
+                let LockDescriptor::HtlcSha256(ref htlc) = descriptor else {
+                    return Err(format!(
+                        "input {input_index} HtlcSha256Refund mode requires a SHA-256 HTLC lock descriptor"
+                    ));
+                };
+                let sk = hex::decode(signer_secret_key_hex.trim()).map_err(|e| e.to_string())?;
+                let sig = sign_message(&sk, &spend_digest).map_err(|e| e.to_string())?;
+                verify_signature(&htlc.refund_pk, &spend_digest, &sig).map_err(|_| {
+                    format!(
+                        "input {input_index} signer secret key does not match SHA-256 HTLC refund_pk"
+                    )
+                })?;
+                lock_witnesses.push(LockAuthorization {
+                    input_index,
+                    descriptor,
+                    witness: LockWitness::HtlcSha256(HtlcWitness::Refund { sig }),
+                });
+            }
         }
     }
 
@@ -1855,4 +1964,488 @@ pub fn ecash_verify_stark_proof(
     };
 
     Ok(verify_swap_melt(&pub_inputs, &StarkProofBytes(proof_bytes)).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scruple_cash_core::{
+        verify_lock_spend, CustodyConfig, CustodyMode, FederationStatus, FeePolicy,
+        GuardianDescriptor, L1Policy, MintLimits, TreesInfo, DOMAIN_HTLC_SHA256, LOCK_TAG_HTLC,
+        LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK,
+    };
+
+    #[test]
+    fn htlc_sha256_bolt11_vectors_and_domain_separation() {
+        let zeros = [0u8; 32];
+        assert_eq!(
+            hex::encode(compute_htlc_sha256_digest(&zeros)),
+            "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925"
+        );
+
+        let seq: Hash32 = core::array::from_fn(|i| i as u8);
+        assert_eq!(
+            hex::encode(compute_htlc_sha256_digest(&seq)),
+            "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd"
+        );
+
+        let bolt11_preimage = decode_hex_fixed::<32>(
+            "000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f",
+            "preimage",
+        )
+        .unwrap();
+        let sha_digest = compute_htlc_sha256_digest(&bolt11_preimage);
+        assert_eq!(
+            hex::encode(sha_digest),
+            "80a3e0f93d067cc3a7b99b0692dec4aa6077e8a3bc2ea173c602974e09d68474"
+        );
+        assert_ne!(sha_digest, compute_htlc_digest(&bolt11_preimage));
+    }
+
+    #[test]
+    fn htlc_sha256_lock_dto_wire_and_token_roundtrip() {
+        let (rx_pk, _) = generate_keypair_from_seed([0x11u8; 32]);
+        let (rf_pk, _) = generate_keypair_from_seed([0x22u8; 32]);
+        let preimage: Hash32 = core::array::from_fn(|i| i as u8);
+        let payment_hash = compute_htlc_sha256_digest(&preimage);
+        let locktime = 1_800_001_234u64;
+
+        let dto = LockDescriptorDto::HtlcSha256 {
+            htlc_digest_hex: hex::encode(payment_hash),
+            receiver_pk_hex: hex::encode(rx_pk),
+            locktime: locktime.to_string(),
+            refund_pk_hex: hex::encode(rf_pk),
+        };
+        let dto_json = serde_json::to_string(&dto).unwrap();
+        assert!(dto_json.contains("\"kind\":\"htlc_sha256\""));
+        assert_eq!(
+            serde_json::from_str::<LockDescriptorDto>(&dto_json).unwrap(),
+            dto
+        );
+
+        let desc = dto_to_lock_desc(dto.clone()).unwrap();
+        assert_eq!(desc.tag(), LOCK_TAG_HTLC_SHA256);
+        let wire = desc.to_bytes();
+        assert_eq!(wire.len(), 207);
+        assert_eq!(wire[0], LOCK_TAG_HTLC_SHA256);
+
+        // Verify lock_hash matches SIP-0002 domain separation and differs from 0x02 HtlcLock.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&payment_hash);
+        expected.extend_from_slice(&rx_pk);
+        expected.extend_from_slice(&locktime.to_le_bytes());
+        expected.extend_from_slice(&rf_pk);
+        assert_eq!(
+            desc.lock_hash(),
+            blake3_domain(DOMAIN_HTLC_SHA256, &expected)
+        );
+
+        let blake3_same_fields = LockDescriptor::Htlc(HtlcLock {
+            htlc_digest: payment_hash,
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        });
+        assert_ne!(desc.lock_hash(), blake3_same_fields.lock_hash());
+
+        let parsed = LockDescriptor::from_bytes(&wire).unwrap();
+        assert_eq!(parsed, desc);
+        assert_eq!(lock_desc_to_dto(&parsed), dto);
+
+        // TokenV1 round-trip carrying tag 0x03 descriptor bytes.
+        let token = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: 1,
+            fed_id: [0x44u8; 32],
+            gateway_url: "https://mint.example.test".into(),
+            memo: "bolt11-htlc".into(),
+            notes: vec![CompactNote {
+                tree_id: 0,
+                leaf_index: 3,
+                amount: 50_000,
+                secret: [0x77u8; 32],
+                lock_desc: Some(wire),
+            }],
+        };
+        let encoded = token.encode_string().unwrap();
+        let decoded = TokenV1::decode_string(&encoded).unwrap();
+        assert_eq!(decoded, token);
+        let decoded_desc =
+            LockDescriptor::from_bytes(decoded.notes[0].lock_desc.as_deref().unwrap()).unwrap();
+        assert_eq!(decoded_desc, desc);
+    }
+
+    #[test]
+    fn build_witness_and_lock_auths_htlc_sha256_claim_refund_and_guards() {
+        let (rx_pk, rx_sk) = generate_keypair_from_seed([0x31u8; 32]);
+        let (rf_pk, rf_sk) = generate_keypair_from_seed([0x32u8; 32]);
+        let preimage = decode_hex_fixed::<32>(
+            "000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f",
+            "preimage",
+        )
+        .unwrap();
+        let payment_hash = compute_htlc_sha256_digest(&preimage);
+        let locktime = 1_800_000_600u64;
+
+        let sha_desc = LockDescriptor::HtlcSha256(HtlcSha256Lock {
+            htlc_digest: payment_hash,
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        });
+        let sha_desc_hex = hex::encode(sha_desc.to_bytes());
+        let sha_lock_hash = sha_desc.lock_hash();
+
+        let blake3_desc = LockDescriptor::Htlc(HtlcLock {
+            htlc_digest: compute_htlc_digest(&preimage),
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        });
+        let blake3_desc_hex = hex::encode(blake3_desc.to_bytes());
+        let blake3_lock_hash = blake3_desc.lock_hash();
+
+        let fed_id = [0x10u8; 32];
+        let anchor_root = [0x20u8; 32];
+        let bind_digest = [0x30u8; 32];
+        let dummy_sibs: Vec<String> = (0..TREE_DEPTH).map(|_| hex::encode([0u8; 32])).collect();
+
+        let make_output = || {
+            vec![ProveOutputNoteDto {
+                amount: "49999".into(),
+                lock_hash_hex: hex::encode(BEARER_LOCK_HASH),
+                note_id_hex: hex::encode([0x55u8; 32]),
+                recovery_hint: None,
+            }]
+        };
+        let make_input = |lock_hash: Hash32, auth: InputLockAuthSpec| {
+            vec![ProveInputNoteDto {
+                amount: "50000".into(),
+                lock_hash_hex: hex::encode(lock_hash),
+                secret_hex: hex::encode([0x66u8; 32]),
+                leaf_index: 0,
+                merkle_siblings_hex: dummy_sibs.clone(),
+                lock_auth: Some(auth),
+            }]
+        };
+
+        // 1. Valid SHA-256 claim (also test snake_case serde alias).
+        let claim_spec: InputLockAuthSpec = serde_json::from_str(&format!(
+            r#"{{"mode":"htlc_sha256_claim","lock_desc_hex":"{sha_desc_hex}","preimage_hex":"{}","signer_secret_key_hex":"{}"}}"#,
+            hex::encode(preimage),
+            hex::encode(&*rx_sk),
+        ))
+        .unwrap();
+        let (pub_inputs, _, auths, _) = build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(sha_lock_hash, claim_spec),
+            make_output(),
+        )
+        .expect("valid SHA-256 HTLC claim witness");
+        assert_eq!(auths.len(), 1);
+        let auth_json = serde_json::to_string(&auths[0]).unwrap();
+        assert!(auth_json.contains("\"type\":\"htlc_sha256\""));
+        assert!(auth_json.contains("\"path\":\"claim\""));
+        let spend_digest = compute_spend_digest(
+            &pub_inputs.federation_id,
+            pub_inputs.in_tree_id,
+            pub_inputs.out_tree_id,
+            &pub_inputs.nullifiers,
+            &pub_inputs.out_commitments,
+            pub_inputs.melt_amount,
+            pub_inputs.fee,
+            &pub_inputs.bind_digest,
+        )
+        .unwrap();
+        verify_lock_spend(
+            &sha_lock_hash,
+            &auths[0].descriptor,
+            &auths[0].witness,
+            &spend_digest,
+            locktime - 1,
+        )
+        .expect("claim verifies before locktime");
+        assert!(verify_lock_spend(
+            &sha_lock_hash,
+            &auths[0].descriptor,
+            &auths[0].witness,
+            &spend_digest,
+            locktime,
+        )
+        .is_err());
+
+        // 2. Valid SHA-256 refund (also test snake_case serde alias).
+        let refund_spec: InputLockAuthSpec = serde_json::from_str(&format!(
+            r#"{{"mode":"htlc_sha256_refund","lock_desc_hex":"{sha_desc_hex}","signer_secret_key_hex":"{}"}}"#,
+            hex::encode(&*rf_sk),
+        ))
+        .unwrap();
+        let (_, _, refund_auths, _) = build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(sha_lock_hash, refund_spec),
+            make_output(),
+        )
+        .expect("valid SHA-256 HTLC refund witness");
+        let refund_json = serde_json::to_string(&refund_auths[0]).unwrap();
+        assert!(refund_json.contains("\"type\":\"htlc_sha256\""));
+        assert!(refund_json.contains("\"path\":\"refund\""));
+        assert!(verify_lock_spend(
+            &sha_lock_hash,
+            &refund_auths[0].descriptor,
+            &refund_auths[0].witness,
+            &spend_digest,
+            locktime - 1,
+        )
+        .is_err());
+        verify_lock_spend(
+            &sha_lock_hash,
+            &refund_auths[0].descriptor,
+            &refund_auths[0].witness,
+            &spend_digest,
+            locktime,
+        )
+        .expect("refund verifies at locktime");
+
+        // 3. Wrong preimage rejected.
+        let bad_preimage = build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                sha_lock_hash,
+                InputLockAuthSpec::HtlcSha256Claim {
+                    lock_desc_hex: sha_desc_hex.clone(),
+                    preimage_hex: hex::encode([0xFFu8; 32]),
+                    signer_secret_key_hex: hex::encode(&*rx_sk),
+                },
+            ),
+            make_output(),
+        );
+        assert!(bad_preimage
+            .err()
+            .unwrap()
+            .contains("SHA-256 HTLC preimage does not match"));
+
+        // 4. Wrong signer key rejected on claim & refund.
+        let bad_claim_key = build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                sha_lock_hash,
+                InputLockAuthSpec::HtlcSha256Claim {
+                    lock_desc_hex: sha_desc_hex.clone(),
+                    preimage_hex: hex::encode(preimage),
+                    signer_secret_key_hex: hex::encode(&*rf_sk),
+                },
+            ),
+            make_output(),
+        );
+        assert!(bad_claim_key
+            .err()
+            .unwrap()
+            .contains("SHA-256 HTLC receiver_pk"));
+
+        let bad_refund_key = build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                sha_lock_hash,
+                InputLockAuthSpec::HtlcSha256Refund {
+                    lock_desc_hex: sha_desc_hex.clone(),
+                    signer_secret_key_hex: hex::encode(&*rx_sk),
+                },
+            ),
+            make_output(),
+        );
+        assert!(bad_refund_key
+            .err()
+            .unwrap()
+            .contains("SHA-256 HTLC refund_pk"));
+
+        // 5. Cross-domain mode/descriptor mismatch rejected in both directions.
+        assert!(build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                sha_lock_hash,
+                InputLockAuthSpec::HtlcClaim {
+                    lock_desc_hex: sha_desc_hex.clone(),
+                    preimage_hex: hex::encode(preimage),
+                    signer_secret_key_hex: hex::encode(&*rx_sk),
+                },
+            ),
+            make_output(),
+        )
+        .is_err());
+
+        assert!(build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                blake3_lock_hash,
+                InputLockAuthSpec::HtlcSha256Claim {
+                    lock_desc_hex: blake3_desc_hex.clone(),
+                    preimage_hex: hex::encode(preimage),
+                    signer_secret_key_hex: hex::encode(&*rx_sk),
+                },
+            ),
+            make_output(),
+        )
+        .is_err());
+
+        assert!(build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                sha_lock_hash,
+                InputLockAuthSpec::HtlcRefund {
+                    lock_desc_hex: sha_desc_hex,
+                    signer_secret_key_hex: hex::encode(&*rf_sk),
+                },
+            ),
+            make_output(),
+        )
+        .is_err());
+
+        assert!(build_witness_and_lock_auths(
+            fed_id,
+            0,
+            0,
+            anchor_root,
+            0,
+            1,
+            bind_digest,
+            make_input(
+                blake3_lock_hash,
+                InputLockAuthSpec::HtlcSha256Refund {
+                    lock_desc_hex: blake3_desc_hex,
+                    signer_secret_key_hex: hex::encode(&*rf_sk),
+                },
+            ),
+            make_output(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn federation_info_supported_lock_tags_deserialization() {
+        let (pk, _) = generate_keypair_from_seed([0x01u8; 32]);
+        let (mldsa_pk, _) = ecash_attest::mldsa65_keygen().unwrap();
+        let guardian = GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: "https://g0.example.test".into(),
+            mldsa65_pk: mldsa_pk,
+            cold_master_pk: pk,
+            hot_master_pk: pk,
+        };
+        let fed_id = compute_federation_id(1, 1, 1, std::slice::from_ref(&guardian)).unwrap();
+        let info = FederationInfo {
+            federation_id: fed_id,
+            network: Network::Testnet,
+            suite_id: 1,
+            status: FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: CustodyConfig {
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                guardians: vec![guardian],
+                cold_vault_addrs: vec!["txsl1z000".into()],
+                hot_pool_addrs: vec!["txsl1z000".into()],
+                hot_pool_cap_grains: 1_000_000,
+                hot_hourly_rate_limit_grains: 1_000_000,
+                hot_daily_rate_limit_grains: 1_000_000,
+                hot_refill_threshold_grains: 100_000,
+            },
+            trees: TreesInfo {
+                active_tree_id: 0,
+                retired_trees: vec![],
+            },
+            fees: FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 500,
+            },
+            limits: MintLimits {
+                min_mint_grains: 5_000,
+                max_mint_grains: 100_000_000,
+                min_melt_grains: 5_000,
+                max_melt_grains: 100_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: L1Policy {
+                standard_confirmations: 6,
+                fast_confirmations: Some(2),
+                fast_mint_max_grains: 100_000_000,
+                melt_batch_interval_secs: 120,
+                melt_timeout_secs: 86_400,
+                late_deposit_monitor_secs: 2_592_000,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: None,
+            supported_lock_tags: vec![],
+        };
+
+        // Absent/empty => [1, 2] only.
+        let legacy_json = serde_json::to_string(&info).unwrap();
+        assert!(!legacy_json.contains("supported_lock_tags"));
+        let parsed_legacy: FederationInfo = serde_json::from_str(&legacy_json).unwrap();
+        ecash_attest::verify_federation_info(&parsed_legacy).unwrap();
+        assert!(parsed_legacy.supports_lock_tag(LOCK_TAG_P2PK));
+        assert!(parsed_legacy.supports_lock_tag(LOCK_TAG_HTLC));
+        assert!(!parsed_legacy.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+
+        // Explicit [1, 2, 3] advertises SHA-256 HTLC.
+        let mut sha_info = info;
+        sha_info.supported_lock_tags = vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256];
+        let sha_json = serde_json::to_string(&sha_info).unwrap();
+        assert!(sha_json.contains("\"supported_lock_tags\":[1,2,3]"));
+        let parsed_sha: FederationInfo = serde_json::from_str(&sha_json).unwrap();
+        ecash_attest::verify_federation_info(&parsed_sha).unwrap();
+        assert!(parsed_sha.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    }
 }

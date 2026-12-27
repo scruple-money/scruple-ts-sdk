@@ -15,6 +15,7 @@ import {
   computeEpochAttestationDigest,
   computeFederationId,
   computeHtlcDigest,
+  computeHtlcSha256Digest,
   computeNotePrimitives,
   decryptWalletEnvelope,
   deriveEcashNoteSecret,
@@ -43,11 +44,15 @@ import type { ChainProvider } from '../../src/providers/chain-provider.js';
 import { ScrupleElectrumClient } from '../../src/providers/electrum.js';
 import { ScrupleRpcClient } from '../../src/providers/rpc.js';
 import { EncryptedStorageAdapter, MemoryStorageAdapter } from '../../src/storage/index.js';
-import type {
-  FederationInfo,
-  MerkleRootResponse,
-  MerkleSubtreeResponse,
-  SwapResponse,
+import {
+  LOCK_TAG_HTLC,
+  LOCK_TAG_HTLC_SHA256,
+  LOCK_TAG_P2PK,
+  federationSupportsLockTag,
+  type FederationInfo,
+  type MerkleRootResponse,
+  type MerkleSubtreeResponse,
+  type SwapResponse,
 } from '../../src/types/ecash.js';
 
 describe('Adversarial Security & Schema Contract Regressions', () => {
@@ -910,8 +915,86 @@ describe('Adversarial Security & Schema Contract Regressions', () => {
       await expect(w2.pollMeltQuote(fedInfo.federation_id, 'melt_pathb_missing')).rejects.toThrow(
         /missing refund_leaf_index/i,
       );
+
+      // SIP-0002 Lock Tag 0x03 capability gating:
+      // Legacy federation (supported_lock_tags absent) implicitly supports [1, 2] ONLY.
+      expect(w2.supportsLockTag(fedInfo.federation_id, LOCK_TAG_P2PK)).toBe(true);
+      expect(w2.supportsLockTag(fedInfo.federation_id, LOCK_TAG_HTLC)).toBe(true);
+      expect(w2.supportsLockTag(fedInfo.federation_id, LOCK_TAG_HTLC_SHA256)).toBe(false);
+
+      const shaPaymentHash = await computeHtlcSha256Digest('11'.repeat(32));
+      const receiverPk = await w2.getLockPubkeyHex();
+      await expect(
+        w2.createHtlcSha256Note(fedInfo.federation_id, 50_000n, shaPaymentHash, receiverPk, 600n),
+      ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+      await expect(
+        w2.createHtlcNote(fedInfo.federation_id, 50_000n, shaPaymentHash, receiverPk, 600n, {
+          hashType: 'sha256',
+        }),
+      ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+
+      // Explicitly advertising [1, 2] (0x03 disabled by operator) also refuses 0x03 creation!
+      fedInfo = { ...fedInfo, supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC] };
+      await expect(
+        w2.createHtlcSha256Note(fedInfo.federation_id, 50_000n, shaPaymentHash, receiverPk, 600n),
+      ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
     } finally {
       devServer.close();
+    }
+
+    // Multi-guardian quorum /v1/info capability check:
+    // - Rolling-upgrade compatibility: guardian omitting supported_lock_tags agrees with guardian advertising [1, 2]
+    // - Byzantine spoofing defense: rogue guardian advertising [1, 2, 3] cannot form quorum with honest [1, 2] guardian
+    const mkInfoServer = (tags?: number[]) =>
+      http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+        const payload: FederationInfo =
+          tags === undefined
+            ? { ...fedInfo, supported_lock_tags: undefined }
+            : { ...fedInfo, supported_lock_tags: tags };
+        res.end(JSON.stringify(payload));
+      });
+    const legacyG = mkInfoServer(undefined);
+    const disabledG = mkInfoServer([LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
+    const spoofG = mkInfoServer([LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]);
+    let pLeg = 0;
+    let pDis = 0;
+    let pSpoof = 0;
+    await Promise.all([
+      new Promise<void>((r) =>
+        legacyG.listen(0, '127.0.0.1', () => {
+          pLeg = (legacyG.address() as { port: number }).port;
+          r();
+        }),
+      ),
+      new Promise<void>((r) =>
+        disabledG.listen(0, '127.0.0.1', () => {
+          pDis = (disabledG.address() as { port: number }).port;
+          r();
+        }),
+      ),
+      new Promise<void>((r) =>
+        spoofG.listen(0, '127.0.0.1', () => {
+          pSpoof = (spoofG.address() as { port: number }).port;
+          r();
+        }),
+      ),
+    ]);
+    try {
+      const rollingClient = new ScrupleMintClient({
+        urls: [`http://127.0.0.1:${pLeg}`, `http://127.0.0.1:${pDis}`],
+      });
+      const quorumInfo = await rollingClient.getInfoQuorum(2);
+      expect(federationSupportsLockTag(quorumInfo, LOCK_TAG_HTLC_SHA256)).toBe(false);
+
+      const spoofClient = new ScrupleMintClient({
+        urls: [`http://127.0.0.1:${pDis}`, `http://127.0.0.1:${pSpoof}`],
+      });
+      await expect(spoofClient.getInfoQuorum(2)).rejects.toThrow(/disagreed/i);
+    } finally {
+      legacyG.close();
+      disabledG.close();
+      spoofG.close();
     }
   });
 });

@@ -19,3 +19,11 @@ export {
   type EcashWalletEvents,
   type EcashWalletOptions,
 } from './wallet.js';
+export {
+  LOCK_TAG_HTLC,
+  LOCK_TAG_HTLC_SHA256,
+  LOCK_TAG_P2PK,
+  federationSupportsLockTag,
+  getSupportedLockTags,
+  lockDescriptorTag,
+} from '../types/ecash.js';

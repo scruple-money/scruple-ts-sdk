@@ -9,22 +9,23 @@
  */
 
 import { readResponseTextWithLimit } from '../providers/http-limit.js';
-import type {
-  CheckStateResponse,
-  FederationInfo,
-  MeltQuote,
-  MeltRequest,
-  MeltResponse,
-  MeltSpeed,
-  MerklePathResponse,
-  MerkleRootResponse,
-  MerkleSubtreeResponse,
-  MintQuote,
-  MintRequest,
-  MintResponse,
-  RestoreResponse,
-  SwapRequest,
-  SwapResponse,
+import {
+  getSupportedLockTags,
+  type CheckStateResponse,
+  type FederationInfo,
+  type MeltQuote,
+  type MeltRequest,
+  type MeltResponse,
+  type MeltSpeed,
+  type MerklePathResponse,
+  type MerkleRootResponse,
+  type MerkleSubtreeResponse,
+  type MintQuote,
+  type MintRequest,
+  type MintResponse,
+  type RestoreResponse,
+  type SwapRequest,
+  type SwapResponse,
 } from '../types/ecash.js';
 import { AttestationError, MintApiError, NetworkError } from '../types/errors.js';
 
@@ -256,6 +257,54 @@ export class ScrupleMintClient {
 
   async getInfo(): Promise<FederationInfo> {
     return this.request<FederationInfo>('GET', '/v1/info');
+  }
+
+  /**
+   * Fetch `/v1/info` across independent guardian URLs and require `requiredAgreement` responses
+   * to agree on canonical federation policy (including normalized `supported_lock_tags`, where
+   * absent/empty normalizes to `[1, 2]` for rolling-upgrade compatibility).
+   */
+  async getInfoQuorum(requiredAgreement: number): Promise<FederationInfo> {
+    return this.queryQuorum<FederationInfo>('GET', '/v1/info', undefined, {
+      requiredAgreement,
+      label: 'GET /v1/info',
+      canonicalKey: (info) =>
+        JSON.stringify({
+          federation_id: info.federation_id.toLowerCase(),
+          network: info.network,
+          suite_id: info.suite_id,
+          status: info.status,
+          migration_target_fed_id: info.migration_target_fed_id ?? null,
+          migration_deadline_unix: info.migration_deadline_unix ?? null,
+          custody: {
+            mode: info.custody.mode,
+            threshold: info.custody.threshold,
+            guardians_total: info.custody.guardians_total,
+            guardians: [...info.custody.guardians]
+              .sort((a, b) => a.guardian_id - b.guardian_id)
+              .map((g) => ({
+                guardian_id: g.guardian_id,
+                mldsa65_pk: g.mldsa65_pk.toLowerCase(),
+                cold_master_pk: g.cold_master_pk.toLowerCase(),
+                hot_master_pk: g.hot_master_pk.toLowerCase(),
+              })),
+            cold_vault_addrs: info.custody.cold_vault_addrs,
+            hot_pool_addrs: info.custody.hot_pool_addrs,
+            hot_pool_cap_grains: info.custody.hot_pool_cap_grains,
+            hot_hourly_rate_limit_grains: info.custody.hot_hourly_rate_limit_grains,
+            hot_daily_rate_limit_grains: info.custody.hot_daily_rate_limit_grains,
+            hot_refill_threshold_grains: info.custody.hot_refill_threshold_grains,
+          },
+          fees: info.fees,
+          limits: info.limits,
+          l1_policy: info.l1_policy,
+          supported_lock_tags: getSupportedLockTags(info),
+          trees: {
+            active_tree_id: info.trees.active_tree_id,
+            retired_trees: [...info.trees.retired_trees].sort((a, b) => a.tree_id - b.tree_id),
+          },
+        }),
+    });
   }
 
   async getReserves(): Promise<Record<string, unknown>> {
