@@ -55,6 +55,22 @@ function validatePositiveU62Decimal(amountGrains: bigint, label: string): string
   return amountGrains.toString(10);
 }
 
+/** Canonicalize a guardian gateway URL for deterministic quorum comparison. */
+function canonicalizeGuardianUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const auth = parsed.username
+      ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+      : '';
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${auth}${parsed.host}${normalizedPath}${parsed.search}${parsed.hash}`;
+  } catch {
+    return trimmed;
+  }
+}
+
 export class ScrupleMintClient {
   private readonly urls: string[];
   private readonly timeoutMs: number;
@@ -281,9 +297,18 @@ export class ScrupleMintClient {
             threshold: info.custody.threshold,
             guardians_total: info.custody.guardians_total,
             guardians: [...info.custody.guardians]
-              .sort((a, b) => a.guardian_id - b.guardian_id)
+              .sort((a, b) => {
+                if (a.guardian_id !== b.guardian_id) return a.guardian_id - b.guardian_id;
+                const aPk = a.mldsa65_pk.toLowerCase();
+                const bPk = b.mldsa65_pk.toLowerCase();
+                if (aPk !== bPk) return aPk < bPk ? -1 : 1;
+                const aUrl = canonicalizeGuardianUrl(a.url ?? '');
+                const bUrl = canonicalizeGuardianUrl(b.url ?? '');
+                return aUrl < bUrl ? -1 : aUrl > bUrl ? 1 : 0;
+              })
               .map((g) => ({
                 guardian_id: g.guardian_id,
+                url: canonicalizeGuardianUrl(g.url ?? ''),
                 mldsa65_pk: g.mldsa65_pk.toLowerCase(),
                 cold_master_pk: g.cold_master_pk.toLowerCase(),
                 hot_master_pk: g.hot_master_pk.toLowerCase(),

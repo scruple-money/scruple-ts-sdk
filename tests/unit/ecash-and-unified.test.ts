@@ -487,7 +487,21 @@ async function startCryptographicMockMint() {
   // Sanity reference to keep helper import used
   expect(computeNotePrimitives).toBeTypeOf('function');
 
-  return { server, baseUrl, fedInfo, swapRequests };
+  return {
+    server,
+    baseUrl,
+    fedInfo,
+    swapRequests,
+    setSupportedLockTags(tags: number[] | undefined) {
+      if (tags === undefined) {
+        const next = { ...fedInfo };
+        delete next.supported_lock_tags;
+        fedInfo = next;
+      } else {
+        fedInfo = { ...fedInfo, supported_lock_tags: tags };
+      }
+    },
+  };
 }
 
 describe('End-to-End Unified ScrupleWallet + SIP-0002 EcashWallet (Real ML-DSA-65 + Winterfell STARKs)', () => {
@@ -647,7 +661,50 @@ describe('End-to-End Unified ScrupleWallet + SIP-0002 EcashWallet (Real ML-DSA-6
     expect(inspectedSha.notes[0]?.lock?.kind).toBe('htlc_sha256');
     expect(inspectedSha.notes[0]?.lockDescHex?.startsWith('03')).toBe(true);
 
-    // Bob verifies incoming 0x03 HTLC (rejects wrong expectedHashType, accepts 'sha256')
+    // Also create a 0x02 BLAKE3 HTLC to verify strict hash-type separation in verifyIncomingHtlc.
+    const { invoice: blake3Invoice, preimageHex: blake3Preimage } = await bob.createHtlcInvoice(
+      fed.federation_id,
+      1_500_000n,
+    );
+    const { send: blake3Send } = await alice.createHtlcNote(
+      fed.federation_id,
+      blake3Invoice.amountGrains,
+      blake3Invoice.htlcDigestHex,
+      blake3Invoice.receiverPkHex,
+      900n,
+    );
+
+    // Blocking #1: omitted expectedHashType strictly defaults to 'blake3' (0x02) — accepts 0x02 and rejects 0x03!
+    await bob.verifyIncomingHtlc(blake3Send.token, {
+      expectedFederationId: fed.federation_id,
+      expectedHtlcDigestHex: blake3Invoice.htlcDigestHex,
+      minAmountGrains: 1_500_000n,
+      outgoingLocktimeSecs: 300n,
+    });
+    await bob.verifyIncomingHtlc(blake3Send.token, {
+      expectedFederationId: fed.federation_id,
+      expectedHtlcDigestHex: blake3Invoice.htlcDigestHex,
+      minAmountGrains: 1_500_000n,
+      outgoingLocktimeSecs: 300n,
+      expectedHashType: 'blake3',
+    });
+    await expect(
+      bob.verifyIncomingHtlc(blake3Send.token, {
+        expectedFederationId: fed.federation_id,
+        expectedHtlcDigestHex: blake3Invoice.htlcDigestHex,
+        minAmountGrains: 1_500_000n,
+        outgoingLocktimeSecs: 300n,
+        expectedHashType: 'sha256',
+      }),
+    ).rejects.toThrow(/does not match/i);
+    await expect(
+      bob.verifyIncomingHtlc(shaSend.token, {
+        expectedFederationId: fed.federation_id,
+        expectedHtlcDigestHex: shaInvoice.htlcDigestHex,
+        minAmountGrains: 4_000_000n,
+        outgoingLocktimeSecs: 300n,
+      }),
+    ).rejects.toThrow(/does not match/i);
     await expect(
       bob.verifyIncomingHtlc(shaSend.token, {
         expectedFederationId: fed.federation_id,
@@ -664,6 +721,48 @@ describe('End-to-End Unified ScrupleWallet + SIP-0002 EcashWallet (Real ML-DSA-6
       outgoingLocktimeSecs: 300n,
       expectedHashType: 'sha256',
     });
+
+    // Blocking #2: verifyIncomingHtlc, receive, claimHtlc, and refundHtlc MUST reject 0x03 tokens
+    // when the federation advertises [1, 2] or omits supported_lock_tags (before proving/submitting).
+    const swapsBeforeUnsupported = mint.swapRequests.length;
+    try {
+      for (const unsupportedTags of [[LOCK_TAG_P2PK, LOCK_TAG_HTLC], undefined] as const) {
+        mint.setSupportedLockTags(unsupportedTags ? [...unsupportedTags] : undefined);
+        await expect(
+          bob.verifyIncomingHtlc(shaSend.token, {
+            expectedFederationId: fed.federation_id,
+            expectedHtlcDigestHex: shaInvoice.htlcDigestHex,
+            minAmountGrains: 4_000_000n,
+            outgoingLocktimeSecs: 300n,
+            expectedHashType: 'sha256',
+          }),
+        ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+        await expect(
+          bob.receive(shaSend.token, { htlcPreimageHex: shaPreimage }),
+        ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+        await expect(bob.claimHtlc(shaSend.token, shaPreimage)).rejects.toThrow(
+          /does not advertise support for lock tag 0x03/i,
+        );
+        await expect(alice.refundHtlc(shaSend.token)).rejects.toThrow(
+          /does not advertise support for lock tag 0x03/i,
+        );
+        // Auto-join receive path must also reject 0x03 on [1, 2] / legacy federation.
+        const { wallet: freshReceiver } = await EcashWallet.create({ network: 'testnet' });
+        await expect(
+          freshReceiver.receive(shaSend.token, {
+            autoJoinFederation: true,
+            htlcPreimageHex: shaPreimage,
+          }),
+        ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+      }
+      expect(mint.swapRequests.length).toBe(swapsBeforeUnsupported);
+    } finally {
+      mint.setSupportedLockTags([LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]);
+    }
+
+    // Claim both the 0x02 and 0x03 HTLCs once [1, 2, 3] is advertised again.
+    const bobBlake3Claim = await bob.claimHtlc(blake3Send.token, blake3Preimage);
+    expect(bobBlake3Claim.receivedGrains).toBe(1_499_999n);
 
     const bobShaClaim = await bob.claimHtlc(shaSend.token, shaPreimage);
     expect(bobShaClaim.receivedGrains).toBe(3_999_999n);

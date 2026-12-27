@@ -922,6 +922,14 @@ describe('Adversarial Security & Schema Contract Regressions', () => {
       expect(w2.supportsLockTag(fedInfo.federation_id, LOCK_TAG_HTLC)).toBe(true);
       expect(w2.supportsLockTag(fedInfo.federation_id, LOCK_TAG_HTLC_SHA256)).toBe(false);
 
+      // 0x03 invoice creation rejects on legacy (omitted supported_lock_tags) federation.
+      await expect(w2.createHtlcSha256Invoice(fedInfo.federation_id, 50_000n)).rejects.toThrow(
+        /does not advertise support for lock tag 0x03/i,
+      );
+      await expect(
+        w2.createHtlcInvoice(fedInfo.federation_id, 50_000n, { hashType: 'sha256' }),
+      ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+
       const shaPaymentHash = await computeHtlcSha256Digest('11'.repeat(32));
       const receiverPk = await w2.getLockPubkeyHex();
       await expect(
@@ -933,33 +941,81 @@ describe('Adversarial Security & Schema Contract Regressions', () => {
         }),
       ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
 
-      // Explicitly advertising [1, 2] (0x03 disabled by operator) also refuses 0x03 creation!
+      // Explicitly advertising [1, 2] (0x03 disabled by operator) also refuses 0x03 note & invoice creation!
       fedInfo = { ...fedInfo, supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC] };
       await expect(
         w2.createHtlcSha256Note(fedInfo.federation_id, 50_000n, shaPaymentHash, receiverPk, 600n),
       ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+      await expect(w2.createHtlcSha256Invoice(fedInfo.federation_id, 50_000n)).rejects.toThrow(
+        /does not advertise support for lock tag 0x03/i,
+      );
+      await expect(
+        w2.createHtlcInvoice(fedInfo.federation_id, 50_000n, { hashType: 'sha256' }),
+      ).rejects.toThrow(/does not advertise support for lock tag 0x03/i);
+      // Regular 0x02 BLAKE3 invoice creation still succeeds on [1, 2]-only federations.
+      const blake3InvOnLegacy = await w2.createHtlcInvoice(fedInfo.federation_id, 50_000n);
+      expect(blake3InvOnLegacy.invoice.hashType).toBe('blake3');
+
+      // Once federation advertises [1, 2, 3] and wallet syncs, 0x03 invoice creation succeeds!
+      fedInfo = {
+        ...fedInfo,
+        supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256],
+      };
+      await w2.syncFederation(fedInfo.federation_id);
+      const shaInv1 = await w2.createHtlcSha256Invoice(fedInfo.federation_id, 50_000n);
+      expect(shaInv1.invoice.hashType).toBe('sha256');
+      expect(await computeHtlcSha256Digest(shaInv1.preimageHex)).toBe(shaInv1.invoice.htlcDigestHex);
+      expect(w2.getHtlcPreimage(shaInv1.invoice.htlcDigestHex)).toBe(shaInv1.preimageHex);
+      const shaInv2 = await w2.createHtlcInvoice(fedInfo.federation_id, 50_000n, {
+        hashType: 'sha256',
+      });
+      expect(shaInv2.invoice.hashType).toBe('sha256');
+      expect(w2.getHtlcPreimage(shaInv2.invoice.htlcDigestHex)).toBe(shaInv2.preimageHex);
     } finally {
       devServer.close();
     }
 
-    // Multi-guardian quorum /v1/info capability check:
+    // Multi-guardian quorum /v1/info capability & guardian URL integrity checks:
     // - Rolling-upgrade compatibility: guardian omitting supported_lock_tags agrees with guardian advertising [1, 2]
     // - Byzantine spoofing defense: rogue guardian advertising [1, 2, 3] cannot form quorum with honest [1, 2] guardian
-    const mkInfoServer = (tags?: number[]) =>
+    // - Guardian URL tampering defense: rogue guardian altering custody.guardians[*].url cannot form quorum with honest
+    //   guardians and is excluded when honest guardians reach quorum
+    const mkInfoServer = (override: Partial<FederationInfo> | ((base: FederationInfo) => FederationInfo)) =>
       http.createServer((_req, res) => {
         res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
         const payload: FederationInfo =
-          tags === undefined
-            ? { ...fedInfo, supported_lock_tags: undefined }
-            : { ...fedInfo, supported_lock_tags: tags };
+          typeof override === 'function' ? override(fedInfo) : { ...fedInfo, ...override };
         res.end(JSON.stringify(payload));
       });
-    const legacyG = mkInfoServer(undefined);
-    const disabledG = mkInfoServer([LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
-    const spoofG = mkInfoServer([LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]);
+    const legacyG = mkInfoServer({ supported_lock_tags: undefined });
+    const disabledG = mkInfoServer({ supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC] });
+    const spoofG = mkInfoServer({
+      supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256],
+    });
+    const honestUrlTrailingSlashG = mkInfoServer((base) => ({
+      ...base,
+      supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC],
+      custody: {
+        ...base.custody,
+        guardians: base.custody.guardians.map((g) => ({ ...g, url: `${g.url}/` })),
+      },
+    }));
+    const evilUrlG = mkInfoServer((base) => ({
+      ...base,
+      supported_lock_tags: [LOCK_TAG_P2PK, LOCK_TAG_HTLC],
+      custody: {
+        ...base.custody,
+        guardians: base.custody.guardians.map((g) => ({
+          ...g,
+          url: 'https://evil-guardian.attacker.invalid',
+        })),
+      },
+    }));
     let pLeg = 0;
     let pDis = 0;
     let pSpoof = 0;
+    let pSlash = 0;
+    let pEvilUrl = 0;
     await Promise.all([
       new Promise<void>((r) =>
         legacyG.listen(0, '127.0.0.1', () => {
@@ -979,6 +1035,18 @@ describe('Adversarial Security & Schema Contract Regressions', () => {
           r();
         }),
       ),
+      new Promise<void>((r) =>
+        honestUrlTrailingSlashG.listen(0, '127.0.0.1', () => {
+          pSlash = (honestUrlTrailingSlashG.address() as { port: number }).port;
+          r();
+        }),
+      ),
+      new Promise<void>((r) =>
+        evilUrlG.listen(0, '127.0.0.1', () => {
+          pEvilUrl = (evilUrlG.address() as { port: number }).port;
+          r();
+        }),
+      ),
     ]);
     try {
       const rollingClient = new ScrupleMintClient({
@@ -991,10 +1059,30 @@ describe('Adversarial Security & Schema Contract Regressions', () => {
         urls: [`http://127.0.0.1:${pDis}`, `http://127.0.0.1:${pSpoof}`],
       });
       await expect(spoofClient.getInfoQuorum(2)).rejects.toThrow(/disagreed/i);
+
+      // Tampered guardian URL breaks 2-of-2 agreement with an honest guardian!
+      const evilUrl2of2 = new ScrupleMintClient({
+        urls: [`http://127.0.0.1:${pEvilUrl}`, `http://127.0.0.1:${pDis}`],
+      });
+      await expect(evilUrl2of2.getInfoQuorum(2)).rejects.toThrow(/disagreed/i);
+
+      // In a 2-of-3 quorum with the Byzantine guardian listed first, honest guardians agree
+      // (even across trailing-slash canonicalization) and exclude the tampered URL response!
+      const evilUrl2of3 = new ScrupleMintClient({
+        urls: [
+          `http://127.0.0.1:${pEvilUrl}`,
+          `http://127.0.0.1:${pDis}`,
+          `http://127.0.0.1:${pSlash}`,
+        ],
+      });
+      const honestQuorum = await evilUrl2of3.getInfoQuorum(2);
+      expect(honestQuorum.custody.guardians[0]!.url.replace(/\/+$/, '')).toBe(devUrl);
     } finally {
       legacyG.close();
       disabledG.close();
       spoofG.close();
+      honestUrlTrailingSlashG.close();
+      evilUrlG.close();
     }
   });
 });
