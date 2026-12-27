@@ -62,8 +62,10 @@ import {
   type NetworkId,
 } from '../types/common.js';
 import {
+  DEFAULT_SOFT_BALANCE_CAP_GRAINS,
   LOCK_TAG_HTLC,
   LOCK_TAG_HTLC_SHA256,
+  MAX_PREPARED_RECEIVE_SECRETS,
   federationSupportsLockTag,
   getSupportedLockTags,
   lockDescriptorTag,
@@ -74,6 +76,8 @@ import {
   type HtlcHashType,
   type HtlcInvoice,
   type HtlcSecretRecord,
+  type ImportPreparedReceiveOptions,
+  type ImportPreparedReceiveResult,
   type LockDescriptor,
   type MeltQuote,
   type MeltResponse,
@@ -82,11 +86,16 @@ import {
   type MintQuote,
   type PendingMeltRecord,
   type PendingMintQuoteRecord,
+  type PreparedFederationSnapshot,
+  type PreparedReceiveBundle,
+  type PreparedReceiveReceipt,
+  type PreparedReceiveSecret,
   type ReceiveEcashResult,
   type SendEcashResult,
 } from '../types/ecash.js';
 import { AttestationError, InsufficientFundsError, ScrupleError } from '../types/errors.js';
 import { ScrupleMintClient } from './mint-client.js';
+import { deriveReceiveRequestId } from './prepared-receive.js';
 
 export const BEARER_LOCK_HASH_HEX = '0'.repeat(64);
 export const SUBTREE_BUCKET_SIZE = 1024;
@@ -126,6 +135,8 @@ interface StoredFederationRecord {
   /** Strictly ML-DSA-65 root-attested monotonic epoch ID & timestamp (never raw `/v1/info`!). */
   attestedEpochId: number;
   attestedEpochTimestamp: number;
+  /** Optional persisted per-federation soft balance cap in grains (defaults to DEFAULT_SOFT_BALANCE_CAP_GRAINS). */
+  softBalanceCapGrains?: string;
 }
 
 interface PersistedEcashState {
@@ -136,6 +147,11 @@ interface PersistedEcashState {
   subseedIndex?: number;
   federations: Record<string, StoredFederationRecord>;
   noteCounters: Record<string, number>;
+  /**
+   * SIP-0002 §3.6 bounded refillable prepared-receive counter reservations keyed by
+   * `${federationId}:${treeId}` (at most `MAX_PREPARED_RECEIVE_SECRETS = 32` entries per key).
+   */
+  preparedReservations?: Record<string, number[]>;
   mintClaimCounters: Record<string, number>;
   notes: Array<Omit<EcashNote, 'amount'> & { amount: string }>;
   pendingMintQuotes: Array<Omit<PendingMintQuoteRecord, 'amountGrains'> & { amountGrains: string }>;
@@ -234,6 +250,25 @@ function validatePersistedEcashState(
   if (!s.federations || typeof s.federations !== 'object' || !Array.isArray(s.notes)) {
     throw new ScrupleError('INVALID_WALLET_STATE', 'Malformed stored eCash wallet structure');
   }
+  if (s.preparedReservations !== undefined) {
+    if (!s.preparedReservations || typeof s.preparedReservations !== 'object') {
+      throw new ScrupleError('INVALID_WALLET_STATE', 'Malformed preparedReservations map');
+    }
+    for (const counters of Object.values(s.preparedReservations as Record<string, unknown>)) {
+      if (
+        !Array.isArray(counters) ||
+        counters.length > MAX_PREPARED_RECEIVE_SECRETS ||
+        !counters.every(
+          (c) => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c <= 0xffff_ffff,
+        )
+      ) {
+        throw new ScrupleError(
+          'INVALID_WALLET_STATE',
+          'Invalid preparedReservations entry in stored eCash wallet state',
+        );
+      }
+    }
+  }
   return s as unknown as PersistedEcashState;
 }
 
@@ -255,6 +290,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   private readonly subseedIndex?: number;
   private federations = new Map<string, StoredFederationRecord>();
   private noteCounters = new Map<string, number>();
+  private preparedReservations = new Map<string, number[]>();
   private mintClaimCounters = new Map<string, number>();
   private notes: EcashNote[] = [];
   private pendingMintQuotes = new Map<string, PendingMintQuoteRecord>();
@@ -281,6 +317,12 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     }
     for (const [k, v] of Object.entries(state.noteCounters ?? {})) {
       this.noteCounters.set(k, v);
+    }
+    for (const [k, v] of Object.entries(state.preparedReservations ?? {})) {
+      this.preparedReservations.set(
+        k.toLowerCase(),
+        [...new Set(v)].sort((a, b) => a - b),
+      );
     }
     for (const [k, v] of Object.entries(state.mintClaimCounters ?? {})) {
       this.mintClaimCounters.set(k, v);
@@ -479,9 +521,12 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
    */
   async joinFederation(
     gatewayUrl: string,
-    options?: { expectedFederationId?: string },
+    options?: { expectedFederationId?: string; softBalanceCapGrains?: bigint },
   ): Promise<FederationInfo> {
     return this.mutex.run(async () => {
+      if (options?.softBalanceCapGrains !== undefined && options.softBalanceCapGrains < 0n) {
+        throw new ScrupleError('INVALID_AMOUNT', 'softBalanceCapGrains must be >= 0');
+      }
       const client = this.makeClient([gatewayUrl]);
       const info = await client.getInfo();
       if (
@@ -493,7 +538,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         );
       }
 
-      await this.validateAndStoreFederation(info, gatewayUrl);
+      await this.validateAndStoreFederation(info, gatewayUrl, options?.softBalanceCapGrains);
       const fedId = info.federation_id.toLowerCase();
       const rec = this.requireFederation(fedId);
 
@@ -573,7 +618,31 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     }
   }
 
-  private async validateAndStoreFederation(info: FederationInfo, seedUrl: string): Promise<void> {
+  /** Get the configured per-federation soft balance cap in grains (default: 100 XSL). */
+  getSoftBalanceCap(federationId: string): bigint {
+    const rec = this.requireFederation(federationId);
+    return rec.softBalanceCapGrains !== undefined
+      ? BigInt(rec.softBalanceCapGrains)
+      : DEFAULT_SOFT_BALANCE_CAP_GRAINS;
+  }
+
+  /** Set the per-federation soft balance cap in grains and persist atomically. */
+  async setSoftBalanceCap(federationId: string, capGrains: bigint): Promise<void> {
+    if (capGrains < 0n) {
+      throw new ScrupleError('INVALID_AMOUNT', 'softBalanceCapGrains must be >= 0');
+    }
+    await this.mutex.run(async () => {
+      const rec = this.requireFederation(federationId);
+      rec.softBalanceCapGrains = capGrains.toString();
+      await this.save();
+    });
+  }
+
+  private async validateAndStoreFederation(
+    info: FederationInfo,
+    seedUrl: string,
+    softBalanceCapGrains?: bigint,
+  ): Promise<void> {
     if (info.network !== this.network) {
       throw new AttestationError(
         `Federation network "${info.network}" does not match wallet network "${this.network}"`,
@@ -628,6 +697,10 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       // M4: NEVER seed attestedEpochTimestamp from unverified `/v1/info`!
       attestedEpochId: existing?.attestedEpochId ?? 0,
       attestedEpochTimestamp: existing?.attestedEpochTimestamp ?? 0,
+      softBalanceCapGrains:
+        softBalanceCapGrains !== undefined
+          ? softBalanceCapGrains.toString()
+          : existing?.softBalanceCapGrains,
     });
   }
 
@@ -818,10 +891,329 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
 
   private async allocateNoteCounter(federationId: string, treeId: number): Promise<number> {
     const key = `${federationId.toLowerCase()}:${treeId}`;
-    const cur = this.noteCounters.get(key) ?? 0;
+    const reserved = new Set(this.preparedReservations.get(key) ?? []);
+    let cur = this.noteCounters.get(key) ?? 0;
+    while (reserved.has(cur)) {
+      cur++;
+    }
     this.noteCounters.set(key, cur + 1);
     await this.save(); // M2: Durably reserve HD counter BEFORE network broadcast!
     return cur;
+  }
+
+  // ---- SIP-0002 §3.6 Prepared Receive Secrets (Seedless Bearer Swap-on-Receipt) ----
+
+  /** Return the currently reserved unused prepared-receive counters for `(federationId, treeId)`. */
+  listPreparedReservations(federationId: string, treeId?: number): number[] {
+    const rec = this.requireFederation(federationId);
+    const targetTree = treeId ?? rec.info.trees.active_tree_id;
+    const key = `${federationId.toLowerCase()}:${targetTree}`;
+    return [...(this.preparedReservations.get(key) ?? [])];
+  }
+
+  /**
+   * Prepare or refill a bounded pool (`1 <= targetCount <= MAX_PREPARED_RECEIVE_SECRETS = 32`) of
+   * single-use receive secrets for `(federationId, active_tree_id)` along with a pinned verified
+   * federation trust snapshot (SIP-0002 §3.6).
+   *
+   * **Refill-without-gap-explosion guarantee:** Existing unused reservations for
+   * `(federationId, active_tree_id)` are retained and returned across lock/unlock cycles, allocating
+   * ONLY `max(0, targetCount - existing.length)` fresh counters so repeated unlocks never create
+   * counter gaps that break `/v1/restore` (`DEFAULT_RESTORE_GAP_LIMIT = 200`).
+   *
+   * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** Compromising the returned bundle never
+   * exposes `master_seed_64`, other HD counters, P2PK/HTLC SQIsign keys, or mint-claim keys,
+   * **but each prepared `secretHex` remains the full bearer spend secret of any note received into
+   * it even after verified import into this wallet** until that note is later spent or rotated.
+   */
+  async prepareReceiveSecrets(
+    federationId: string,
+    targetCount: number,
+    options?: { softBalanceCapGrains?: bigint },
+  ): Promise<PreparedReceiveBundle> {
+    return this.mutex.run(async () => {
+      if (
+        typeof targetCount !== 'number' ||
+        !Number.isInteger(targetCount) ||
+        targetCount < 1 ||
+        targetCount > MAX_PREPARED_RECEIVE_SECRETS
+      ) {
+        throw new ScrupleError(
+          'INVALID_PREPARED_COUNT',
+          `targetCount must be an integer in 1..${MAX_PREPARED_RECEIVE_SECRETS}`,
+        );
+      }
+      if (options?.softBalanceCapGrains !== undefined && options.softBalanceCapGrains < 0n) {
+        throw new ScrupleError('INVALID_AMOUNT', 'softBalanceCapGrains must be >= 0');
+      }
+
+      const rec = this.requireFederation(federationId);
+      const fedId = federationId.toLowerCase();
+      const treeId = rec.info.trees.active_tree_id;
+      const key = `${fedId}:${treeId}`;
+
+      const reserved = [...(this.preparedReservations.get(key) ?? [])].sort((a, b) => a - b);
+      let mutated = false;
+      if (reserved.length < targetCount) {
+        const reservedSet = new Set(reserved);
+        let nextCounter = this.noteCounters.get(key) ?? 0;
+        while (reserved.length < targetCount) {
+          while (reservedSet.has(nextCounter)) {
+            nextCounter++;
+          }
+          if (nextCounter > 0xffff_ffff) {
+            throw new ScrupleError('COUNTER_OVERFLOW', 'eCash HD note counter u32 overflow');
+          }
+          reserved.push(nextCounter);
+          reservedSet.add(nextCounter);
+          nextCounter++;
+        }
+        reserved.sort((a, b) => a - b);
+        this.noteCounters.set(key, nextCounter);
+        this.preparedReservations.set(key, reserved);
+        mutated = true;
+      }
+
+      if (mutated) {
+        await this.save();
+      }
+
+      const selectedCounters = reserved.slice(0, targetCount);
+      const secrets: PreparedReceiveSecret[] = [];
+      for (const counter of selectedCounters) {
+        const derived = await deriveEcashNoteSecret(this.masterSeedHex, fedId, treeId, counter);
+        secrets.push({
+          federationId: fedId,
+          treeId,
+          counter,
+          secretHex: derived.secretHex,
+        });
+      }
+
+      const softBalanceCapGrains =
+        options?.softBalanceCapGrains !== undefined
+          ? options.softBalanceCapGrains
+          : this.getSoftBalanceCap(fedId);
+      const federation: PreparedFederationSnapshot = {
+        info: structuredClone(rec.info),
+        guardianUrls: [...rec.gatewayUrls],
+        lastAttestedEpochId: rec.attestedEpochId,
+        lastAttestedEpochTimestamp: rec.attestedEpochTimestamp,
+        softBalanceCapGrains,
+        currentUnspentGrains: this.getBalance(fedId),
+      };
+
+      return {
+        version: 1,
+        federation,
+        secrets,
+      };
+    });
+  }
+
+  /**
+   * Cryptographically verify and import a `PreparedReceiveReceipt` produced while this wallet was
+   * locked (SIP-0002 §3.6 #6).
+   *
+   * Verification steps enforced atomically before mutating state:
+   * 1. Re-derive expected `secret` from `this.masterSeedHex` via `deriveEcashNoteSecret(fedId, treeId, counter)`
+   *    and strictly reject any mismatch.
+   * 2. Re-compute and verify `noteId`, `commitment`, and `nullifier` from the verified secret.
+   * 3. Verify M-of-N ML-DSA-65 attestations on BOTH `receipt.swapResponse` (bound to deterministic
+   *    `deriveReceiveRequestId(nf0, noteId)`) AND `receipt.attestedRoot`, and verify the depth-28
+   *    BLAKE3 Merkle inclusion path against `receipt.attestedRoot.anchor_root` (optionally also
+   *    cross-checking live guardians when `options.verifyOnline === true`).
+   * 4. Monotonically advance `noteCounters[fedId:treeId] >= counter + 1`, retire `counter` from the
+   *    prepared reservation pool, advance attested epochs strictly from verified ML-DSA-65 responses,
+   *    reconcile any matching local spent input nullifiers (self-receive), and deduplicate cleanly.
+   *
+   * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** The imported note's `secretHex` originated
+   * in the prepared-receive store and remains its full bearer spend secret until the note is later
+   * spent or rotated to a fresh unlocked counter.
+   */
+  async importPreparedReceive(
+    receipt: PreparedReceiveReceipt,
+    options?: ImportPreparedReceiveOptions,
+  ): Promise<ImportPreparedReceiveResult> {
+    return this.mutex.run(async () => {
+      if (!receipt || typeof receipt !== 'object' || receipt.version !== 1) {
+        throw new ScrupleError(
+          'INVALID_PREPARED_RECEIPT',
+          'PreparedReceiveReceipt must be a version 1 object',
+        );
+      }
+      if (
+        !Number.isInteger(receipt.counter) ||
+        receipt.counter < 0 ||
+        receipt.counter > 0xffff_ffff
+      ) {
+        throw new ScrupleError('INVALID_PREPARED_RECEIPT', 'Invalid receipt counter');
+      }
+      if (!Array.isArray(receipt.inputNullifiers) || receipt.inputNullifiers.length === 0) {
+        throw new ScrupleError(
+          'INVALID_PREPARED_RECEIPT',
+          'PreparedReceiveReceipt missing inputNullifiers',
+        );
+      }
+
+      const fedId = receipt.federationId.toLowerCase();
+      const rec = this.requireFederation(fedId);
+      const rNote = receipt.note;
+      if (
+        !rNote ||
+        rNote.federationId.toLowerCase() !== fedId ||
+        rNote.lockHashHex.toLowerCase() !== BEARER_LOCK_HASH_HEX ||
+        typeof rNote.amount !== 'bigint' ||
+        rNote.amount <= 0n ||
+        rNote.amount >= MAX_NOTE_AMOUNT_EXCLUSIVE ||
+        (rNote.hdCounter !== undefined && rNote.hdCounter !== receipt.counter)
+      ) {
+        throw new ScrupleError(
+          'INVALID_PREPARED_RECEIPT',
+          'PreparedReceiveReceipt note metadata does not match receipt federation/counter/bearer lock',
+        );
+      }
+
+      // 1. Re-derive expected secret from wallet seed and strictly reject any mismatch!
+      const expected = await deriveEcashNoteSecret(
+        this.masterSeedHex,
+        fedId,
+        rNote.treeId,
+        receipt.counter,
+      );
+      if (
+        expected.secretHex.toLowerCase() !== rNote.secretHex.toLowerCase() ||
+        expected.noteIdHex.toLowerCase() !== rNote.noteIdHex.toLowerCase()
+      ) {
+        throw new AttestationError(
+          'Prepared receive receipt secret does not match wallet HD derivation for (federationId, treeId, counter)',
+        );
+      }
+
+      // 2. Re-compute and verify note primitives (noteId, commitment, nullifier).
+      const prim = await computeNotePrimitives({
+        federationId: fedId,
+        treeId: rNote.treeId,
+        amountGrains: rNote.amount,
+        lockHashHex: BEARER_LOCK_HASH_HEX,
+        secretHex: expected.secretHex,
+      });
+      if (
+        prim.noteIdHex.toLowerCase() !== rNote.noteIdHex.toLowerCase() ||
+        prim.commitmentHex.toLowerCase() !== rNote.commitmentHex.toLowerCase() ||
+        prim.nullifierHex.toLowerCase() !== rNote.nullifierHex.toLowerCase()
+      ) {
+        throw new AttestationError(
+          'Prepared receive receipt note primitives failed cryptographic verification',
+        );
+      }
+
+      // 3. Verify M-of-N ML-DSA-65 swap response + attested root + depth-28 Merkle inclusion proof!
+      const expectedRequestId = await deriveReceiveRequestId(
+        receipt.inputNullifiers[0]!,
+        prim.noteIdHex,
+      );
+      if (receipt.swapResponse.leaf_indices[0] !== rNote.leafIndex) {
+        throw new AttestationError(
+          'Prepared receive receipt note leafIndex does not match SwapResponse leaf_indices[0]',
+        );
+      }
+      await verifySwapResponseAttestation(
+        rec.info,
+        receipt.swapResponse,
+        1,
+        expectedRequestId,
+        rNote.treeId,
+      );
+
+      if (
+        !receipt.attestedRoot ||
+        receipt.attestedRoot.tree_id !== rNote.treeId ||
+        receipt.attestedRoot.leaf_count <= rNote.leafIndex ||
+        receipt.attestedRoot.anchor_root.toLowerCase() !== receipt.anchorRootHex.toLowerCase()
+      ) {
+        throw new AttestationError(
+          'Prepared receive receipt attestedRoot does not match receipt anchorRootHex/treeId',
+        );
+      }
+      await verifyMerkleRootAttestation(rec.info, receipt.attestedRoot);
+
+      const merkleValid = await verifyMerklePath(
+        receipt.merkleSiblingsHex,
+        prim.commitmentHex,
+        rNote.leafIndex,
+        receipt.attestedRoot.anchor_root,
+      );
+      if (!merkleValid) {
+        throw new AttestationError(
+          'Prepared receive receipt Merkle inclusion proof failed verification against attestedRoot',
+        );
+      }
+
+      if (options?.verifyOnline) {
+        await this.verifyOutputLeafInclusions(fedId, rNote.treeId, [
+          { leafIndex: rNote.leafIndex, commitmentHex: prim.commitmentHex },
+        ]);
+      }
+
+      // 4. Advance attested epoch monotonically ONLY from ML-DSA-65 verified responses.
+      this.advanceAttestedEpoch(rec, receipt.swapResponse.epoch_id, receipt.swapResponse.epoch_timestamp);
+      this.advanceAttestedEpoch(rec, receipt.attestedRoot.epoch_id, receipt.attestedRoot.epoch_timestamp);
+
+      // 5. Advance monotonic counter to >= counter + 1 and consume counter from reservation pool.
+      const key = `${fedId}:${rNote.treeId}`;
+      const existingNext = this.noteCounters.get(key) ?? 0;
+      if (receipt.counter + 1 > existingNext) {
+        this.noteCounters.set(key, receipt.counter + 1);
+      }
+      const curReserved = this.preparedReservations.get(key);
+      if (curReserved) {
+        const nextReserved = curReserved.filter((c) => c !== receipt.counter);
+        if (nextReserved.length > 0) this.preparedReservations.set(key, nextReserved);
+        else this.preparedReservations.delete(key);
+      }
+
+      // 6. Reconcile any local notes matching spent inputNullifiers (self-receive).
+      const spentInputNfs = new Set(receipt.inputNullifiers.map((nf) => nf.toLowerCase()));
+      for (const n of this.notes) {
+        const nfLower = n.nullifierHex.toLowerCase();
+        if (spentInputNfs.has(nfLower) && nfLower !== prim.nullifierHex.toLowerCase()) {
+          n.state = 'SPENT';
+        }
+      }
+
+      // 7. Deduplicate cleanly (idempotent if imported twice).
+      const existingNote = this.notes.find(
+        (n) => n.nullifierHex.toLowerCase() === prim.nullifierHex.toLowerCase(),
+      );
+      if (existingNote) {
+        await this.save();
+        return { note: existingNote, alreadyImported: true };
+      }
+
+      const verifiedNote: EcashNote = {
+        federationId: fedId,
+        treeId: rNote.treeId,
+        leafIndex: rNote.leafIndex,
+        amount: rNote.amount,
+        secretHex: expected.secretHex,
+        noteIdHex: prim.noteIdHex,
+        commitmentHex: prim.commitmentHex,
+        nullifierHex: prim.nullifierHex,
+        lockHashHex: BEARER_LOCK_HASH_HEX,
+        state: 'UNSPENT',
+        hdCounter: receipt.counter,
+      };
+      this.notes.push(verifiedNote);
+      await this.save();
+      this.emit('ecash:received', {
+        federationId: fedId,
+        receivedGrains: verifiedNote.amount,
+        feeGrains: 0n,
+        notes: [verifiedNote],
+      });
+      return { note: verifiedNote, alreadyImported: false };
+    });
   }
 
   private async allocateMintClaimCounter(federationId: string): Promise<number> {
@@ -2514,6 +2906,15 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         if (minSafeNext > existing) {
           this.noteCounters.set(key, minSafeNext);
         }
+        // Retire any prepared reservations that were already discovered on-chain/federation.
+        if (maxFoundCounter >= 0) {
+          const curRes = this.preparedReservations.get(key);
+          if (curRes) {
+            const remaining = curRes.filter((c) => c > maxFoundCounter);
+            if (remaining.length > 0) this.preparedReservations.set(key, remaining);
+            else this.preparedReservations.delete(key);
+          }
+        }
       }
 
       await this.save();
@@ -2608,6 +3009,9 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       subseedIndex: this.subseedIndex,
       federations: Object.fromEntries(this.federations.entries()),
       noteCounters: Object.fromEntries(this.noteCounters.entries()),
+      ...(this.preparedReservations.size > 0
+        ? { preparedReservations: Object.fromEntries(this.preparedReservations.entries()) }
+        : {}),
       mintClaimCounters: Object.fromEntries(this.mintClaimCounters.entries()),
       notes: this.notes.map((n) => ({ ...n, amount: n.amount.toString() })),
       pendingMintQuotes: [...this.pendingMintQuotes.values()].map((q) => ({

@@ -17,10 +17,14 @@ import type { NetworkId } from '../types/common.js';
 import { ScrupleError } from '../types/errors.js';
 import type {
   EcashFederationBalance,
+  ImportPreparedReceiveOptions,
+  ImportPreparedReceiveResult,
   MeltQuote,
   MeltResponse,
   MeltSpeed,
   MintQuote,
+  PreparedReceiveBundle,
+  PreparedReceiveReceipt,
 } from '../types/ecash.js';
 import type {
   OnChainBalance,
@@ -226,6 +230,32 @@ export class ScrupleWallet {
     }
     await this.ecash.recoverPending();
     return this.getBalance();
+  }
+
+  /**
+   * Prepare or refill a bounded pool (`1..=32`) of SIP-0002 §3.6 prepared receive secrets for
+   * seedless bearer swap-on-receipt while this unified wallet is locked.
+   *
+   * Works identically on both primary mnemonic wallets and SIP-0003 sub-seed wallets.
+   * See `EcashWallet.prepareReceiveSecrets` for the post-import bearer secret exposure boundary.
+   */
+  async prepareReceiveSecrets(
+    federationId: string,
+    targetCount: number,
+    options?: { softBalanceCapGrains?: bigint },
+  ): Promise<PreparedReceiveBundle> {
+    return this.ecash.prepareReceiveSecrets(federationId, targetCount, options);
+  }
+
+  /**
+   * Verify and import a seedlessly received `PreparedReceiveReceipt` upon wallet unlock.
+   * Delegates to `this.ecash.importPreparedReceive`.
+   */
+  async importPreparedReceive(
+    receipt: PreparedReceiveReceipt,
+    options?: ImportPreparedReceiveOptions,
+  ): Promise<ImportPreparedReceiveResult> {
+    return this.ecash.importPreparedReceive(receipt, options);
   }
 
   /**

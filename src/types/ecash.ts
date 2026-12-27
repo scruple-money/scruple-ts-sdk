@@ -5,6 +5,17 @@ export const LOCK_TAG_P2PK = 0x01;
 export const LOCK_TAG_HTLC = 0x02;
 export const LOCK_TAG_HTLC_SHA256 = 0x03;
 
+/**
+ * Maximum number of unused prepared receive secrets per `(federation_id, tree_id)` (SIP-0002 §3.6).
+ * Strictly well below `DEFAULT_RESTORE_GAP_LIMIT = 200` to prevent counter gaps breaking `/v1/restore`.
+ */
+export const MAX_PREPARED_RECEIVE_SECRETS = 32;
+
+/**
+ * Default per-federation soft balance cap (100 XSL = 10,000,000,000 grains) per SIP-0002 §2.
+ */
+export const DEFAULT_SOFT_BALANCE_CAP_GRAINS = 10_000_000_000n;
+
 export type HtlcHashType = 'blake3' | 'sha256';
 
 export type CustodyMode = 'federated_xsl2_tiered' | 'single_node_dev';
@@ -501,4 +512,118 @@ export interface ReceiveEcashResult {
   receivedGrains: bigint;
   feeGrains: bigint;
   notes: EcashNote[];
+}
+
+/**
+ * A single pre-derived, single-use receive secret bound explicitly to
+ * `(federationId, treeId, counter)` per SIP-0002 §3.6.
+ *
+ * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):**
+ * Compromising a prepared receive secret never exposes `master_seed_64`, other HD counters,
+ * P2PK/HTLC SQIsign keys, or mint-claim keys, **but `secretHex` remains the full bearer spend
+ * secret of any note received into it even after verified import into the full wallet** until
+ * that note is later spent or rotated to a fresh unlocked counter.
+ */
+export interface PreparedReceiveSecret {
+  readonly federationId: string;
+  readonly treeId: number;
+  readonly counter: number;
+  readonly secretHex: string;
+}
+
+/**
+ * Pinned federation trust snapshot captured while the full wallet is unlocked (SIP-0002 §3.6 #4).
+ * Seedless receive MUST run strictly against this pinned snapshot and MUST NOT silently auto-join
+ * unknown federations or trust unpinned `token.gateway_url`.
+ */
+export interface PreparedFederationSnapshot {
+  readonly info: FederationInfo;
+  readonly guardianUrls: string[];
+  readonly lastAttestedEpochId: number;
+  readonly lastAttestedEpochTimestamp: number;
+  readonly softBalanceCapGrains: bigint;
+  readonly currentUnspentGrains: bigint;
+}
+
+/**
+ * Write-ahead log (WAL) record persisted BEFORE calling `POST /v1/swap` during seedless receive.
+ * Keyed on `(federationId, inTreeId, nf0Hex)` (matching SIP-0002 §6.3 idempotency cache) so
+ * mid-HTTP crashes or retries reuse the exact same `(preparedSecret, requestId, outCommitments,
+ * bindDigest, recoveryHints)` without burning a second prepared slot.
+ */
+export interface PendingPreparedReceiveWal {
+  readonly federationId: string;
+  readonly inTreeId: number;
+  readonly nf0Hex: string;
+  readonly outTreeId: number;
+  readonly counter: number;
+  readonly secretHex: string;
+  readonly requestId: string;
+  readonly feeGrains: bigint;
+  readonly outAmountGrains: bigint;
+  readonly outCommitmentsHex: string[];
+  readonly bindDigestHex: string;
+  readonly recoveryHints: RecoveryHintEnvelope[];
+  readonly inputNullifiersHex: string[];
+  readonly createdAtUnix: number;
+}
+
+/**
+ * Portable, seedless prepared receive bundle exported by an unlocked `EcashWallet`
+ * (`prepareReceiveSecrets`) for receiving plain bearer `scashA...` tokens while the master
+ * seed / sub-seed remains locked (SIP-0002 §3.6).
+ *
+ * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** Every `secretHex` in `secrets` remains
+ * the full bearer spend secret of any note received with it even after verified import into the
+ * full wallet until that note is later spent or rotated.
+ */
+export interface PreparedReceiveBundle {
+  readonly version: 1;
+  readonly federation: PreparedFederationSnapshot;
+  readonly secrets: PreparedReceiveSecret[];
+  /** Active in-flight pre-swap WAL entries keyed by `${federationId}:${inTreeId}:${nf0Hex}`. */
+  readonly pendingWal?: Record<string, PendingPreparedReceiveWal>;
+  /**
+   * Already-consumed `${treeId}:${counter}` slots tracked by `PreparedReceiveVault` so stale
+   * bundle refreshes can never resurrect a previously used prepared counter.
+   */
+  readonly consumedSlots?: string[];
+}
+
+/**
+ * Verified receipt returned by seedless `receiveWithPrepared()` / `PreparedReceiveVault.receive()`,
+ * ready to pass to `EcashWallet.importPreparedReceive(receipt)` on subsequent full-wallet unlock.
+ *
+ * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** The imported note's `secretHex` was
+ * pre-derived from the prepared receive store and remains its full bearer spend secret until the
+ * note is later spent or rotated to a fresh unlocked counter.
+ */
+export interface PreparedReceiveReceipt {
+  readonly version: 1;
+  readonly federationId: string;
+  readonly inTreeId: number;
+  readonly inputNullifiers: string[];
+  readonly note: EcashNote;
+  readonly swapResponse: SwapResponse;
+  readonly counter: number;
+  readonly anchorRootHex: string;
+  readonly merkleSiblingsHex: string[];
+  /** ML-DSA-65 quorum-attested Merkle root under which `merkleSiblingsHex` was verified. */
+  readonly attestedRoot: MerkleRootResponse;
+  readonly updatedAttestedEpochId: number;
+  readonly updatedAttestedEpochTimestamp: number;
+}
+
+export interface ImportPreparedReceiveOptions {
+  /**
+   * When `true`, additionally cross-checks the received output leaf against live federation
+   * guardians via subtree sync during unlock import (default: `false`, verifying full offline
+   * M-of-N ML-DSA-65 attestations + Merkle path against `receipt.attestedRoot`).
+   */
+  verifyOnline?: boolean;
+}
+
+export interface ImportPreparedReceiveResult {
+  readonly note: EcashNote;
+  readonly alreadyImported: boolean;
 }
