@@ -12,12 +12,14 @@
  */
 
 import {
+  MAX_SUBSEED_INDEX,
   addressHashFromPubkey,
   buildAndSignRbfBump,
   buildAndSignTx,
   decodeTransaction,
   decryptWalletEnvelope,
   deriveHdKey,
+  deriveSubSeedToken,
   encryptWalletEnvelope,
   entropyToMnemonic,
   formatAddressBech32m,
@@ -28,7 +30,9 @@ import {
   parsePlaintextWalletEnvelope,
   type BuildSingleSigTxInput,
   type ShrinkProofSigner,
+  type SubSeedInput,
 } from '../crypto/index.js';
+import { resolveSubSeedInput } from '../crypto/subseed-input.js';
 import type { ChainProvider } from '../providers/chain-provider.js';
 import { MemoryStorageAdapter, type StorageAdapter } from '../storage/index.js';
 import {
@@ -84,6 +88,8 @@ interface PersistedOnChainState {
   network: NetworkId;
   masterSeedHex: string;
   mnemonicEntropyHex?: string;
+  /** SIP-0003: Present (>= 1) ONLY when this wallet was initialized from a one-way sub-seed. */
+  subseedIndex?: number;
   nextReceiveIndex: number;
   nextChangeIndex: number;
   keys: KeyRecord[];
@@ -132,6 +138,28 @@ function validatePersistedState(raw: unknown, expectedNetwork: NetworkId): Persi
   if (typeof s.masterSeedHex !== 'string' || !/^[0-9a-fA-F]{128}$/.test(s.masterSeedHex)) {
     throw new ScrupleError('INVALID_WALLET_STATE', 'Invalid or missing masterSeedHex');
   }
+  if (s.subseedIndex !== undefined) {
+    if (
+      typeof s.subseedIndex !== 'number' ||
+      !Number.isInteger(s.subseedIndex) ||
+      s.subseedIndex < 1 ||
+      s.subseedIndex > MAX_SUBSEED_INDEX
+    ) {
+      throw new ScrupleError(
+        'INVALID_WALLET_STATE',
+        'Invalid subseedIndex (must be integer in 1..4294967295)',
+      );
+    }
+    if (s.mnemonicEntropyHex !== undefined) {
+      throw new ScrupleError(
+        'INVALID_WALLET_STATE',
+        'Sub-seed wallet state must never persist mnemonicEntropyHex',
+      );
+    }
+    if (/^0{128}$/.test(s.masterSeedHex)) {
+      throw new ScrupleError('INVALID_WALLET_STATE', 'Sub-seed wallet cannot use an all-zero seed');
+    }
+  }
   if (
     typeof s.nextReceiveIndex !== 'number' ||
     !Number.isInteger(s.nextReceiveIndex) ||
@@ -166,6 +194,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
 
   private masterSeedHex: string;
   private mnemonicEntropyHex?: string;
+  private readonly subseedIndex?: number;
   private nextReceiveIndex: number;
   private nextChangeIndex: number;
   private keys: KeyRecord[];
@@ -188,6 +217,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
 
     this.masterSeedHex = state.masterSeedHex.toLowerCase();
     this.mnemonicEntropyHex = state.mnemonicEntropyHex?.toLowerCase();
+    this.subseedIndex = state.subseedIndex;
     this.nextReceiveIndex = state.nextReceiveIndex;
     this.nextChangeIndex = state.nextChangeIndex;
     this.keys = state.keys;
@@ -277,6 +307,45 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     return wallet;
   }
 
+  /**
+   * Create or restore an isolated SIP-0003 sub-wallet from a checksummed `xslsubA...` envelope
+   * (or a verified `DecodedSubSeed`).
+   *
+   * All L1 `scruple-hd-v1` receive/change derivations use `sub_seed_64` starting at index `0`.
+   * Sub-seed wallets never persist a master mnemonic and refuse deriving nested sub-seeds.
+   */
+  static async fromSubSeed(
+    subSeed: SubSeedInput,
+    options: OnChainWalletOptions,
+  ): Promise<OnChainWallet> {
+    const decoded = await resolveSubSeedInput(subSeed);
+    const key0 = await deriveHdKey(decoded.subSeedHex, 0);
+    const state: PersistedOnChainState = {
+      version: 1,
+      network: options.network,
+      masterSeedHex: decoded.subSeedHex,
+      subseedIndex: decoded.subseedIndex,
+      nextReceiveIndex: 2,
+      nextChangeIndex: 1,
+      keys: [
+        {
+          address: key0.legacyAddress,
+          addrHashHex: key0.addrHashHex,
+          pubkeyHex: key0.pubkeyHex,
+          secretKeyHex: key0.secretKeyHex,
+          hdIndex: 0,
+          isChange: false,
+        },
+      ],
+      frozenOutpoints: [],
+      labels: {},
+      pendingTxs: [],
+    };
+    const wallet = new OnChainWallet(state, options);
+    await wallet.save();
+    return wallet;
+  }
+
   /** Load an existing `OnChainWallet` from its `StorageAdapter` (strictly validates schema & network). */
   static async load(options: OnChainWalletOptions): Promise<OnChainWallet | null> {
     const storage = options.storage ?? new MemoryStorageAdapter();
@@ -321,6 +390,31 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
         'UNSUPPORTED_WALLET',
         'Imported wallet.json does not contain a valid 64-byte master_seed_hex',
       );
+    }
+    if (desktop.subseed_index !== undefined) {
+      if (
+        typeof desktop.subseed_index !== 'number' ||
+        !Number.isInteger(desktop.subseed_index) ||
+        desktop.subseed_index < 1 ||
+        desktop.subseed_index > MAX_SUBSEED_INDEX
+      ) {
+        throw new ScrupleError(
+          'INVALID_WALLET_STATE',
+          'Imported wallet.json has invalid subseed_index (must be integer in 1..4294967295)',
+        );
+      }
+      if (desktop.mnemonic_entropy_hex !== undefined) {
+        throw new ScrupleError(
+          'INVALID_WALLET_STATE',
+          'Imported sub-seed wallet.json must not contain mnemonic_entropy_hex',
+        );
+      }
+      if (/^0{128}$/.test(desktop.master_seed_hex)) {
+        throw new ScrupleError(
+          'INVALID_WALLET_STATE',
+          'Imported sub-seed wallet.json cannot use an all-zero seed',
+        );
+      }
     }
 
     const keys: KeyRecord[] = [];
@@ -371,6 +465,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       network: options.network,
       masterSeedHex: desktop.master_seed_hex,
       mnemonicEntropyHex: desktop.mnemonic_entropy_hex,
+      subseedIndex: desktop.subseed_index,
       nextReceiveIndex: nextReceive,
       nextChangeIndex: nextChange,
       keys,
@@ -425,8 +520,38 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
     }
   }
 
+  /**
+   * Return the active 64-byte HD seed hex (on a SIP-0003 sub-seed wallet, this is `sub_seed_64`,
+   * never the parent master seed).
+   */
   getMasterSeedHex(): string {
     return this.masterSeedHex;
+  }
+
+  /** Return `true` if this wallet was initialized from a SIP-0003 one-way sub-seed. */
+  isSubSeedWallet(): boolean {
+    return this.subseedIndex !== undefined;
+  }
+
+  /** Return the SIP-0003 `subseedIndex` (`>= 1`) for sub-seed wallets, or `null` for primary wallets. */
+  getSubSeedIndex(): number | null {
+    return this.subseedIndex ?? null;
+  }
+
+  /**
+   * Derive a SIP-0003 `xslsubA...` portable sub-seed envelope for slot `subseedIndex >= 1`.
+   *
+   * Strictly permitted ONLY on primary mnemonic-backed wallets; sub-seed wallets refuse nested
+   * sub-seed derivation (`SUBSEED_DERIVATION_FORBIDDEN`).
+   */
+  async deriveSubSeedToken(subseedIndex: number): Promise<string> {
+    if (this.subseedIndex !== undefined || !this.mnemonicEntropyHex) {
+      throw new ScrupleError(
+        'SUBSEED_DERIVATION_FORBIDDEN',
+        'Sub-seed derivation is only allowed on primary mnemonic-backed wallets',
+      );
+    }
+    return deriveSubSeedToken(this.masterSeedHex, subseedIndex);
   }
 
   async getMnemonic(): Promise<string | null> {
@@ -437,7 +562,10 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
   async exportEnvelope(passphrase?: string): Promise<string> {
     const desktopPayload: ScrupleDesktopWalletJson = {
       master_seed_hex: this.masterSeedHex,
-      mnemonic_entropy_hex: this.mnemonicEntropyHex,
+      ...(this.mnemonicEntropyHex !== undefined
+        ? { mnemonic_entropy_hex: this.mnemonicEntropyHex }
+        : {}),
+      ...(this.subseedIndex !== undefined ? { subseed_index: this.subseedIndex } : {}),
       next_index: Math.max(this.nextReceiveIndex, this.nextChangeIndex),
       next_receive_index: this.nextReceiveIndex,
       next_change_index: this.nextChangeIndex,
@@ -1083,6 +1211,7 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       network: this.network,
       masterSeedHex: this.masterSeedHex,
       mnemonicEntropyHex: this.mnemonicEntropyHex,
+      subseedIndex: this.subseedIndex,
       nextReceiveIndex: this.nextReceiveIndex,
       nextChangeIndex: this.nextChangeIndex,
       keys: this.keys,

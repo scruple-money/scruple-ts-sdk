@@ -151,6 +151,8 @@ export interface DoubleSpendProofSummary {
 export interface ScrupleDesktopWalletJson {
   master_seed_hex?: string;
   mnemonic_entropy_hex?: string;
+  /** SIP-0003: Present (>= 1) ONLY when this wallet was initialized from a one-way sub-seed. */
+  subseed_index?: number;
   next_index: number;
   next_receive_index: number;
   next_change_index: number;

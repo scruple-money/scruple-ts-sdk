@@ -20,6 +20,7 @@
  */
 
 import {
+  MAX_SUBSEED_INDEX,
   computeContextSecret,
   computeHtlcDigest,
   computeHtlcSha256Digest,
@@ -28,6 +29,7 @@ import {
   decryptRecoveryHint,
   deriveEcashNoteSecret,
   deriveMintClaimKeypair,
+  deriveSubSeedToken,
   deriveUserLockKeypair,
   encodeEcashToken,
   encodeLockDescriptor,
@@ -48,7 +50,9 @@ import {
   type InputLockAuthInput,
   type ProveInputNote,
   type ProveOutputNote,
+  type SubSeedInput,
 } from '../crypto/index.js';
+import { resolveSubSeedInput } from '../crypto/subseed-input.js';
 import { MemoryStorageAdapter, type StorageAdapter } from '../storage/index.js';
 import {
   AsyncMutex,
@@ -128,6 +132,8 @@ interface PersistedEcashState {
   version: 1;
   network: NetworkId;
   masterSeedHex: string;
+  /** SIP-0003: Present (>= 1) ONLY when this wallet was initialized from a one-way sub-seed. */
+  subseedIndex?: number;
   federations: Record<string, StoredFederationRecord>;
   noteCounters: Record<string, number>;
   mintClaimCounters: Record<string, number>;
@@ -209,6 +215,22 @@ function validatePersistedEcashState(
   if (typeof s.masterSeedHex !== 'string' || !/^[0-9a-fA-F]{128}$/.test(s.masterSeedHex)) {
     throw new ScrupleError('INVALID_WALLET_STATE', 'Invalid or missing masterSeedHex');
   }
+  if (s.subseedIndex !== undefined) {
+    if (
+      typeof s.subseedIndex !== 'number' ||
+      !Number.isInteger(s.subseedIndex) ||
+      s.subseedIndex < 1 ||
+      s.subseedIndex > MAX_SUBSEED_INDEX
+    ) {
+      throw new ScrupleError(
+        'INVALID_WALLET_STATE',
+        'Invalid subseedIndex (must be integer in 1..4294967295)',
+      );
+    }
+    if (/^0{128}$/.test(s.masterSeedHex)) {
+      throw new ScrupleError('INVALID_WALLET_STATE', 'Sub-seed wallet cannot use an all-zero seed');
+    }
+  }
   if (!s.federations || typeof s.federations !== 'object' || !Array.isArray(s.notes)) {
     throw new ScrupleError('INVALID_WALLET_STATE', 'Malformed stored eCash wallet structure');
   }
@@ -230,6 +252,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
   private readonly mutex = new AsyncMutex();
 
   private readonly masterSeedHex: string;
+  private readonly subseedIndex?: number;
   private federations = new Map<string, StoredFederationRecord>();
   private noteCounters = new Map<string, number>();
   private mintClaimCounters = new Map<string, number>();
@@ -247,6 +270,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     this.fetchImpl = options.fetch;
     this.timeoutMs = options.timeoutMs;
     this.masterSeedHex = state.masterSeedHex.toLowerCase();
+    this.subseedIndex = state.subseedIndex;
 
     for (const [fedId, rec] of Object.entries(state.federations)) {
       this.federations.set(fedId.toLowerCase(), {
@@ -303,6 +327,12 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     masterSeedHex: string,
     options: EcashWalletOptions,
   ): Promise<EcashWallet> {
+    if (typeof masterSeedHex !== 'string' || !/^[0-9a-fA-F]{128}$/.test(masterSeedHex)) {
+      throw new ScrupleError(
+        'INVALID_SEED',
+        'Invalid masterSeedHex: expected 64-byte hex string (128 hex chars)',
+      );
+    }
     const state: PersistedEcashState = {
       version: 1,
       network: options.network,
@@ -318,6 +348,63 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
     const wallet = new EcashWallet(state, options);
     await wallet.save();
     return wallet;
+  }
+
+  /**
+   * Create or restore an isolated SIP-0003 eCash sub-wallet from a checksummed `xslsubA...`
+   * envelope (or a verified `DecodedSubSeed`).
+   *
+   * All SIP-0002 derivations (`scruple-ecash-secret-v1`, `scruple-ecash-mint-claim-hd-v1`, and
+   * lock keys) use `sub_seed_64` starting at counter `0`. Sub-seed wallets never persist a master
+   * mnemonic and refuse deriving nested sub-seeds.
+   */
+  static async fromSubSeed(
+    subSeed: SubSeedInput,
+    options: EcashWalletOptions,
+  ): Promise<EcashWallet> {
+    const decoded = await resolveSubSeedInput(subSeed);
+    const state: PersistedEcashState = {
+      version: 1,
+      network: options.network,
+      masterSeedHex: decoded.subSeedHex,
+      subseedIndex: decoded.subseedIndex,
+      federations: {},
+      noteCounters: {},
+      mintClaimCounters: {},
+      notes: [],
+      pendingMintQuotes: [],
+      pendingMelts: [],
+      htlcSecrets: [],
+    };
+    const wallet = new EcashWallet(state, options);
+    await wallet.save();
+    return wallet;
+  }
+
+  /** Return `true` if this wallet was initialized from a SIP-0003 one-way sub-seed. */
+  isSubSeedWallet(): boolean {
+    return this.subseedIndex !== undefined;
+  }
+
+  /** Return the SIP-0003 `subseedIndex` (`>= 1`) for sub-seed wallets, or `null` for primary wallets. */
+  getSubSeedIndex(): number | null {
+    return this.subseedIndex ?? null;
+  }
+
+  /**
+   * Derive a SIP-0003 `xslsubA...` portable sub-seed envelope for slot `subseedIndex >= 1`.
+   *
+   * Strictly refused on sub-seed wallets (`SUBSEED_DERIVATION_FORBIDDEN`) to prevent nested
+   * sub-seed chains.
+   */
+  async deriveSubSeedToken(subseedIndex: number): Promise<string> {
+    if (this.subseedIndex !== undefined) {
+      throw new ScrupleError(
+        'SUBSEED_DERIVATION_FORBIDDEN',
+        'Cannot derive nested sub-seeds from a sub-seed wallet',
+      );
+    }
+    return deriveSubSeedToken(this.masterSeedHex, subseedIndex);
   }
 
   static async load(options: EcashWalletOptions): Promise<EcashWallet | null> {
@@ -2518,6 +2605,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       version: 1,
       network: this.network,
       masterSeedHex: this.masterSeedHex,
+      subseedIndex: this.subseedIndex,
       federations: Object.fromEntries(this.federations.entries()),
       noteCounters: Object.fromEntries(this.noteCounters.entries()),
       mintClaimCounters: Object.fromEntries(this.mintClaimCounters.entries()),
