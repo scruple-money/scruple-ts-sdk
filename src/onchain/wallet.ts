@@ -391,19 +391,21 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
         'Imported wallet.json does not contain a valid 64-byte master_seed_hex',
       );
     }
-    if (desktop.subseed_index !== undefined) {
+    const normalizedSubseedIndex = desktop.subseed_index ?? undefined;
+    const normalizedMnemonicEntropy = desktop.mnemonic_entropy_hex ?? undefined;
+    if (normalizedSubseedIndex !== undefined) {
       if (
-        typeof desktop.subseed_index !== 'number' ||
-        !Number.isInteger(desktop.subseed_index) ||
-        desktop.subseed_index < 1 ||
-        desktop.subseed_index > MAX_SUBSEED_INDEX
+        typeof normalizedSubseedIndex !== 'number' ||
+        !Number.isInteger(normalizedSubseedIndex) ||
+        normalizedSubseedIndex < 1 ||
+        normalizedSubseedIndex > MAX_SUBSEED_INDEX
       ) {
         throw new ScrupleError(
           'INVALID_WALLET_STATE',
           'Imported wallet.json has invalid subseed_index (must be integer in 1..4294967295)',
         );
       }
-      if (desktop.mnemonic_entropy_hex !== undefined) {
+      if (normalizedMnemonicEntropy !== undefined) {
         throw new ScrupleError(
           'INVALID_WALLET_STATE',
           'Imported sub-seed wallet.json must not contain mnemonic_entropy_hex',
@@ -464,8 +466,8 @@ export class OnChainWallet extends TypedEventEmitter<OnChainWalletEvents> {
       version: 1,
       network: options.network,
       masterSeedHex: desktop.master_seed_hex,
-      mnemonicEntropyHex: desktop.mnemonic_entropy_hex,
-      subseedIndex: desktop.subseed_index,
+      mnemonicEntropyHex: normalizedMnemonicEntropy,
+      subseedIndex: normalizedSubseedIndex,
       nextReceiveIndex: nextReceive,
       nextChangeIndex: nextChange,
       keys,

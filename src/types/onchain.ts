@@ -149,10 +149,10 @@ export interface DoubleSpendProofSummary {
  * Matches `scruple/src/wallet.rs` (`Wallet`).
  */
 export interface ScrupleDesktopWalletJson {
-  master_seed_hex?: string;
-  mnemonic_entropy_hex?: string;
+  master_seed_hex?: string | null;
+  mnemonic_entropy_hex?: string | null;
   /** SIP-0003: Present (>= 1) ONLY when this wallet was initialized from a one-way sub-seed. */
-  subseed_index?: number;
+  subseed_index?: number | null;
   next_index: number;
   next_receive_index: number;
   next_change_index: number;

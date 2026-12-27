@@ -398,6 +398,46 @@ describe('SIP-0003 Deterministic One-Way Sub-Seed Derivation & xslsubA Codec', (
     expect(plainEnv).not.toContain('mnemonic_entropy_hex');
     expect(JSON.parse(plainEnv).wallet.subseed_index).toBe(1);
 
+    // Cross-repo Rust/serde interop: desktop envelopes may serialize absent Option<T> as JSON null
+    const primaryPlainObj = JSON.parse(await primary.exportEnvelope()) as {
+      version: number;
+      encrypted: boolean;
+      wallet: Record<string, unknown>;
+    };
+    primaryPlainObj.wallet.subseed_index = null;
+    const importedPrimaryNullSubseed = await OnChainWallet.fromPlaintextEnvelope(
+      JSON.stringify(primaryPlainObj),
+      { network: 'testnet' },
+    );
+    expect(importedPrimaryNullSubseed.isSubSeedWallet()).toBe(false);
+    expect(importedPrimaryNullSubseed.getSubSeedIndex()).toBeNull();
+    expect(await importedPrimaryNullSubseed.getMnemonic()).toBe(VECTOR_B_MNEMONIC);
+    expect(await importedPrimaryNullSubseed.deriveSubSeedToken(1)).toBe(VECTOR_B_TOKEN_1);
+
+    const subPlainObj = JSON.parse(plainEnv) as {
+      version: number;
+      encrypted: boolean;
+      wallet: Record<string, unknown>;
+    };
+    subPlainObj.wallet.mnemonic_entropy_hex = null;
+    const importedSubNullMnemonic = await OnChainWallet.fromPlaintextEnvelope(
+      JSON.stringify(subPlainObj),
+      { network: 'testnet' },
+    );
+    expect(importedSubNullMnemonic.isSubSeedWallet()).toBe(true);
+    expect(importedSubNullMnemonic.getSubSeedIndex()).toBe(1);
+    expect(await importedSubNullMnemonic.getMnemonic()).toBeNull();
+    expect(await importedSubNullMnemonic.getPrimaryAddress()).toBe(expectedKey0.testnetAddress);
+    await expect(importedSubNullMnemonic.deriveSubSeedToken(2)).rejects.toMatchObject({
+      code: 'SUBSEED_DERIVATION_FORBIDDEN',
+    });
+
+    // Sub-seed desktop envelope with non-null mnemonic_entropy_hex MUST still be rejected
+    subPlainObj.wallet.mnemonic_entropy_hex = '00'.repeat(32);
+    await expect(
+      OnChainWallet.fromPlaintextEnvelope(JSON.stringify(subPlainObj), { network: 'testnet' }),
+    ).rejects.toThrow(/mnemonic_entropy_hex/i);
+
     // Reject raw hex & raw mnemonics in fromSubSeed
     await expect(
       OnChainWallet.fromSubSeed(VECTOR_B_MASTER_SEED_HEX, { network: 'testnet' }),
