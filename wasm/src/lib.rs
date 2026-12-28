@@ -8,6 +8,7 @@
 mod ecash_attest;
 mod l1_envelope;
 mod l1_tx;
+mod subseed;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -19,14 +20,15 @@ use scruple_cash_core::{
     compute_mint_quote_attestation_digest_for, compute_note_id, compute_nullifier,
     compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint, derive_child_seed,
     derive_hint_tag, derive_mint_claim_keypair, derive_multisig_keypair, derive_note_secret,
-    encrypt_recovery_hint, epoch_attestation_digest, format_address, format_address_bech32m,
-    generate_keypair_from_seed, generate_mnemonic_24, mnemonic_to_master_seed,
-    multisig_address_hash, parse_address, parse_address_with_network, parse_mnemonic_24,
-    sign_message, verify_merkle_path, verify_signature, CompactNote, FederationInfo, Hash32,
-    HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness,
-    MeltRequest, MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote,
-    MintResponse, Network, P2pkLock, P2pkWitness, RecoveryHintEnvelope, SwapRequest, SwapResponse,
-    TokenV1, BEARER_LOCK_HASH, MLDSA65_BFT_CONTEXT, PK_LEN, SIG_LEN, TOKEN_VERSION_V1, TREE_DEPTH,
+    derive_send_note_secret, encrypt_recovery_hint, epoch_attestation_digest, format_address,
+    format_address_bech32m, generate_keypair_from_seed, generate_mnemonic_24,
+    mnemonic_to_master_seed, multisig_address_hash, parse_address, parse_address_with_network,
+    parse_mnemonic_24, sign_message, verify_merkle_path, verify_signature, CompactNote,
+    FederationInfo, Hash32, HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization,
+    LockDescriptor, LockWitness, MeltRequest, MerkleRootResponse, MerkleSubtreeResponse,
+    MintOutputSpec, MintQuote, MintResponse, Network, P2pkLock, P2pkWitness, RecoveryHintEnvelope,
+    SwapRequest, SwapResponse, TokenV1, BEARER_LOCK_HASH, MLDSA65_BFT_CONTEXT, PK_LEN, SIG_LEN,
+    TOKEN_VERSION_V1, TREE_DEPTH,
 };
 use scruple_cash_zk::{
     prove_swap_melt, verify_swap_melt, InputNoteWitness, OutputNoteWitness, StarkProofBytes,
@@ -132,6 +134,44 @@ pub fn blake3_hash_hex(data_hex: &str) -> Result<String, JsValue> {
 pub fn blake3_domain_hash_hex(domain: &str, data_hex: &str) -> Result<String, JsValue> {
     let bytes = hex::decode(data_hex.trim()).map_err(|e| js_err(format!("invalid hex: {e}")))?;
     Ok(hex::encode(blake3_domain(domain.as_bytes(), &bytes)))
+}
+
+// ================================================================================================
+// 1b. SIP-0003 DETERMINISTIC ONE-WAY SUB-SEED DERIVATION (`scruple-subseed-v1` / `xslsubA...`)
+// ================================================================================================
+
+#[derive(Serialize)]
+struct DecodedSubSeedDto {
+    version: u8,
+    subseed_index: u32,
+    sub_seed_hex: String,
+}
+
+#[wasm_bindgen]
+pub fn derive_sub_seed(master_seed_hex: &str, subseed_index: f64) -> Result<String, JsValue> {
+    let idx = subseed::parse_js_subseed_index(subseed_index).map_err(js_err)?;
+    let seed = subseed::decode_secret_hex_64(master_seed_hex, "master_seed").map_err(js_err)?;
+    let derived = subseed::derive_sub_seed(&seed, idx).map_err(js_err)?;
+    Ok(hex::encode(*derived))
+}
+
+#[wasm_bindgen]
+pub fn encode_sub_seed_token(subseed_index: f64, sub_seed_hex: &str) -> Result<String, JsValue> {
+    let idx = subseed::parse_js_subseed_index(subseed_index).map_err(js_err)?;
+    let seed = subseed::decode_secret_hex_64(sub_seed_hex, "sub_seed").map_err(js_err)?;
+    let token = subseed::encode_sub_seed_token(idx, &seed).map_err(js_err)?;
+    Ok(token.to_string())
+}
+
+#[wasm_bindgen]
+pub fn decode_sub_seed_token(token: &str) -> Result<String, JsValue> {
+    let decoded = subseed::decode_sub_seed_token(token).map_err(js_err)?;
+    serde_json::to_string(&DecodedSubSeedDto {
+        version: decoded.version,
+        subseed_index: decoded.subseed_index,
+        sub_seed_hex: hex::encode(*decoded.sub_seed),
+    })
+    .map_err(js_err)
 }
 
 #[derive(Serialize)]
@@ -998,6 +1038,26 @@ pub fn ecash_derive_note_secret(
     let seed = decode_hex_fixed::<64>(master_seed_hex, "master_seed").map_err(js_err)?;
     let fed_id = decode_hex_fixed::<32>(fed_id_hex, "fed_id").map_err(js_err)?;
     let secret = derive_note_secret(&seed, &fed_id, tree_id, counter);
+    let note_id = compute_note_id(&secret);
+    let hint_tag = derive_hint_tag(&secret);
+    serde_json::to_string(&NoteSecretDto {
+        secret_hex: hex::encode(*secret),
+        note_id_hex: hex::encode(note_id),
+        hint_tag_hex: hex::encode(hint_tag),
+    })
+    .map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn ecash_derive_send_note_secret(
+    master_seed_hex: &str,
+    fed_id_hex: &str,
+    tree_id: u32,
+    counter: u32,
+) -> Result<String, JsValue> {
+    let seed = decode_hex_fixed::<64>(master_seed_hex, "master_seed").map_err(js_err)?;
+    let fed_id = decode_hex_fixed::<32>(fed_id_hex, "fed_id").map_err(js_err)?;
+    let secret = derive_send_note_secret(&seed, &fed_id, tree_id, counter);
     let note_id = compute_note_id(&secret);
     let hint_tag = derive_hint_tag(&secret);
     serde_json::to_string(&NoteSecretDto {

@@ -11,7 +11,7 @@
  */
 
 import { initScrupleCrypto, isScrupleCryptoInitialized, type WasmInitSource } from './wasm-loader.js';
-import type { NetworkId } from '../types/common.js';
+import { bytesToHex, type NetworkId } from '../types/common.js';
 import type {
   DecodedTransaction,
   DerivedHdKey,
@@ -132,6 +132,147 @@ export async function blake3Hash(dataHex: string): Promise<string> {
 export async function blake3DomainHash(domain: string, dataHex: string): Promise<string> {
   const w = await initScrupleCrypto();
   return wrapError(() => w.blake3_domain_hash_hex(domain, dataHex));
+}
+
+// ================================================================================================
+// 1b. SIP-0003 DETERMINISTIC ONE-WAY SUB-SEED DERIVATION (`scruple-subseed-v1` / `xslsubA...`)
+// ================================================================================================
+
+/** Canonical SIP-0003 §3.4 portable sub-seed envelope prefix. */
+export const SUBSEED_TOKEN_PREFIX = 'xslsubA';
+/** SIP-0003 §3.4 binary payload schema version (`0x01`). */
+export const SUBSEED_TOKEN_VERSION_V1 = 1;
+/** Exact ASCII length of a canonical `xslsubA...` envelope (`7 + 98 = 105`). */
+export const SUBSEED_TOKEN_LENGTH = 105;
+/** Maximum valid `u32` SIP-0003 sub-seed index (`0xFFFF_FFFF`). */
+export const MAX_SUBSEED_INDEX = 0xffff_ffff;
+/** Recommended default blind-recovery sub-seed gap limit (SIP-0003 §3.5). */
+export const DEFAULT_SUBSEED_GAP_LIMIT = 5;
+
+/** Decoded contents of a verified SIP-0003 `xslsubA...` envelope. */
+export interface DecodedSubSeed {
+  readonly version: number;
+  readonly subseedIndex: number;
+  readonly subSeedHex: string;
+}
+
+/**
+ * Accepted input for `fromSubSeed()` wallet constructors:
+ * - A strict 105-character `xslsubA...` envelope string (raw hex & raw mnemonics are rejected), OR
+ * - An explicitly typed `{ subseedIndex, subSeedHex }` object (e.g., returned by `decodeSubSeedToken`).
+ */
+export type SubSeedInput = string | Pick<DecodedSubSeed, 'subseedIndex' | 'subSeedHex'>;
+
+function assertValidSubSeedIndex(subseedIndex: number): number {
+  if (
+    typeof subseedIndex !== 'number' ||
+    !Number.isInteger(subseedIndex) ||
+    subseedIndex < 1 ||
+    subseedIndex > MAX_SUBSEED_INDEX
+  ) {
+    if (subseedIndex === 0) {
+      throw new CryptoError('InvalidSubSeedIndex(0): subseedIndex must be >= 1');
+    }
+    throw new CryptoError(
+      `InvalidSubSeedIndex: subseedIndex must be an integer in 1..${MAX_SUBSEED_INDEX}`,
+    );
+  }
+  return subseedIndex;
+}
+
+function normalizeSeed64Hex(seed: string | Uint8Array, label: string): string {
+  if (seed instanceof Uint8Array) {
+    if (seed.length !== 64) {
+      throw new CryptoError(`Invalid ${label} length (expected 64 bytes)`);
+    }
+    return bytesToHex(seed);
+  }
+  if (typeof seed !== 'string' || !/^[0-9a-fA-F]{128}$/.test(seed)) {
+    throw new CryptoError(`Invalid ${label}: expected exact 64-byte hex string (128 hex chars)`);
+  }
+  return seed.toLowerCase();
+}
+
+/**
+ * Deterministically derive an isolated one-way 64-byte child sub-seed per SIP-0003 §3.2:
+ *
+ * `sub_seed_64 = BLAKE3_XOF("scruple-subseed-v1" || master_seed_64 || u32_le(subseed_index))[0..64]`
+ *
+ * Hard-rejects `subseedIndex === 0`, non-integers, negative values, and values `> 0xFFFF_FFFF`.
+ * Returns the derived 64-byte sub-seed as a 128-character lowercase hex string.
+ */
+export async function deriveSubSeed(
+  masterSeed: string | Uint8Array,
+  subseedIndex: number,
+): Promise<string> {
+  const idx = assertValidSubSeedIndex(subseedIndex);
+  const masterSeedHex = normalizeSeed64Hex(masterSeed, 'masterSeed');
+  const w = await initScrupleCrypto();
+  return wrapError(() => w.derive_sub_seed(masterSeedHex, idx));
+}
+
+/**
+ * Encode `(subseedIndex, subSeed)` into a canonical 105-character SIP-0003 §3.4 `xslsubA...`
+ * portable envelope with a 4-byte BLAKE3 checksum (`scruple-subseed-token-v1`).
+ *
+ * Hard-rejects `subseedIndex === 0` (or out-of-range/non-integer) and all-zero 64-byte `subSeed`.
+ */
+export async function encodeSubSeedToken(
+  subseedIndex: number,
+  subSeed: string | Uint8Array,
+): Promise<string> {
+  const idx = assertValidSubSeedIndex(subseedIndex);
+  const subSeedHex = normalizeSeed64Hex(subSeed, 'subSeed');
+  const w = await initScrupleCrypto();
+  return wrapError(() => w.encode_sub_seed_token(idx, subSeedHex));
+}
+
+/**
+ * Strictly decode and verify a 105-character SIP-0003 §3.4 `xslsubA...` sub-seed envelope.
+ *
+ * Rejects missing prefix, whitespace, padding (`=`), non-canonical base64url, decoded length != 73,
+ * bad 4-byte BLAKE3 checksum (checked before payload fields), `version !== 1`, `subseedIndex === 0`,
+ * and all-zero `subSeed`. Error messages never echo secret input.
+ */
+export async function decodeSubSeedToken(token: string): Promise<DecodedSubSeed> {
+  if (typeof token !== 'string') {
+    throw new CryptoError('invalid sub-seed token: expected string');
+  }
+  const w = await initScrupleCrypto();
+  return wrapError(() => {
+    const raw = JSON.parse(w.decode_sub_seed_token(token)) as {
+      version: number;
+      subseed_index: number;
+      sub_seed_hex: string;
+    };
+    return {
+      version: raw.version,
+      subseedIndex: raw.subseed_index,
+      subSeedHex: raw.sub_seed_hex,
+    };
+  });
+}
+
+/** Return `true` if and only if `token` is a strictly valid SIP-0003 `xslsubA...` envelope. */
+export async function validateSubSeedToken(token: string): Promise<boolean> {
+  try {
+    await decodeSubSeedToken(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Convenience helper: derive child sub-seed at `subseedIndex >= 1` from `masterSeed` and encode
+ * it directly into the canonical 105-character `xslsubA...` portable envelope.
+ */
+export async function deriveSubSeedToken(
+  masterSeed: string | Uint8Array,
+  subseedIndex: number,
+): Promise<string> {
+  const subSeedHex = await deriveSubSeed(masterSeed, subseedIndex);
+  return encodeSubSeedToken(subseedIndex, subSeedHex);
 }
 
 interface RawDerivedHdKey {
@@ -772,6 +913,28 @@ export async function deriveEcashNoteSecret(
   return wrapError(() => {
     const raw = JSON.parse(
       w.ecash_derive_note_secret(masterSeedHex, federationIdHex, treeId, counter),
+    ) as { secret_hex: string; note_id_hex: string; hint_tag_hex: string };
+    return {
+      secretHex: raw.secret_hex,
+      noteIdHex: raw.note_id_hex,
+      hintTagHex: raw.hint_tag_hex,
+    };
+  });
+}
+
+/**
+ * Deterministically derive a SIP-0002 §3.6 outgoing sent-note secret (`scruple-ecash-send-secret-v1`).
+ */
+export async function deriveEcashSendNoteSecret(
+  masterSeedHex: string,
+  federationIdHex: string,
+  treeId: number,
+  counter: number,
+): Promise<{ secretHex: string; noteIdHex: string; hintTagHex: string }> {
+  const w = await initScrupleCrypto();
+  return wrapError(() => {
+    const raw = JSON.parse(
+      w.ecash_derive_send_note_secret(masterSeedHex, federationIdHex, treeId, counter),
     ) as { secret_hex: string; note_id_hex: string; hint_tag_hex: string };
     return {
       secretHex: raw.secret_hex,

@@ -7,12 +7,14 @@
  * and unified balance/sync APIs.
  */
 
-import { generateMnemonic } from '../crypto/index.js';
+import { generateMnemonic, type SubSeedInput } from '../crypto/index.js';
+import { resolveSubSeedInput } from '../crypto/subseed-input.js';
 import { EcashWallet } from '../ecash/wallet.js';
 import { OnChainWallet } from '../onchain/wallet.js';
 import type { ChainProvider } from '../providers/chain-provider.js';
 import { MemoryStorageAdapter, type StorageAdapter } from '../storage/index.js';
 import type { NetworkId } from '../types/common.js';
+import { ScrupleError } from '../types/errors.js';
 import type {
   EcashFederationBalance,
   MeltQuote,
@@ -92,6 +94,37 @@ export class ScrupleWallet {
     return new ScrupleWallet(options.network, onchain, ecash);
   }
 
+  /**
+   * Initialize or restore an isolated SIP-0003 unified sub-wallet (both L1 on-chain and
+   * SIP-0002 eCash) from a checksummed `xslsubA...` envelope (or a verified `DecodedSubSeed`).
+   *
+   * Sub-seed wallets never persist master mnemonics and refuse deriving nested sub-seeds.
+   */
+  static async fromSubSeed(
+    subSeed: SubSeedInput,
+    options: ScrupleWalletOptions,
+  ): Promise<ScrupleWallet> {
+    const decoded = await resolveSubSeedInput(subSeed);
+    const storage = options.storage ?? new MemoryStorageAdapter();
+    const prefix = options.storagePrefix ?? 'wallet';
+
+    const onchain = await OnChainWallet.fromSubSeed(decoded, {
+      network: options.network,
+      provider: options.provider,
+      storage,
+      storageKey: `${prefix}:onchain:${options.network}`,
+      gapLimit: options.gapLimit,
+    });
+    const ecash = await EcashWallet.fromSubSeed(decoded, {
+      network: options.network,
+      storage,
+      storageKey: `${prefix}:ecash:${options.network}`,
+      fetch: options.fetch,
+    });
+
+    return new ScrupleWallet(options.network, onchain, ecash);
+  }
+
   /** Load an existing unified wallet from its `StorageAdapter` (returns `null` if absent). */
   static async load(options: ScrupleWalletOptions): Promise<ScrupleWallet | null> {
     const storage = options.storage ?? new MemoryStorageAdapter();
@@ -113,18 +146,61 @@ export class ScrupleWallet {
       fetch: options.fetch,
     });
     if (!ecash) {
-      ecash = await EcashWallet.fromMasterSeed(onchain.getMasterSeedHex(), {
-        network: options.network,
-        storage,
-        storageKey: `${prefix}:ecash:${options.network}`,
-        fetch: options.fetch,
-      });
+      const subseedIndex = onchain.getSubSeedIndex();
+      ecash =
+        subseedIndex !== null
+          ? await EcashWallet.fromSubSeed(
+              { subseedIndex, subSeedHex: onchain.getMasterSeedHex() },
+              {
+                network: options.network,
+                storage,
+                storageKey: `${prefix}:ecash:${options.network}`,
+                fetch: options.fetch,
+              },
+            )
+          : await EcashWallet.fromMasterSeed(onchain.getMasterSeedHex(), {
+              network: options.network,
+              storage,
+              storageKey: `${prefix}:ecash:${options.network}`,
+              fetch: options.fetch,
+            });
+    } else if (onchain.getSubSeedIndex() !== ecash.getSubSeedIndex()) {
+      throw new ScrupleError(
+        'INVALID_WALLET_STATE',
+        'Stored on-chain and eCash wallets disagree on SIP-0003 subseedIndex',
+      );
     }
 
     return new ScrupleWallet(options.network, onchain, ecash);
   }
 
-  /** Return the 24-word BIP-39 recovery phrase if stored. */
+  /** Return `true` if this unified wallet was initialized from a SIP-0003 one-way sub-seed. */
+  isSubSeedWallet(): boolean {
+    return this.onchain.isSubSeedWallet() || this.ecash.isSubSeedWallet();
+  }
+
+  /** Return the SIP-0003 `subseedIndex` (`>= 1`) for sub-seed wallets, or `null` for primary wallets. */
+  getSubSeedIndex(): number | null {
+    return this.onchain.getSubSeedIndex();
+  }
+
+  /**
+   * Derive a SIP-0003 `xslsubA...` portable sub-seed envelope for slot `subseedIndex >= 1`.
+   *
+   * Strictly permitted ONLY on primary mnemonic-backed wallets; sub-seed wallets refuse nested
+   * sub-seed derivation (`SUBSEED_DERIVATION_FORBIDDEN`).
+   */
+  async deriveSubSeedToken(subseedIndex: number): Promise<string> {
+    if (this.isSubSeedWallet()) {
+      throw new ScrupleError(
+        'SUBSEED_DERIVATION_FORBIDDEN',
+        'Cannot derive nested sub-seeds from a sub-seed wallet',
+      );
+    }
+    return this.onchain.deriveSubSeedToken(subseedIndex);
+  }
+
+  /** Return the 24-word BIP-39 recovery phrase if stored (`null` on sub-seed wallets). */
   async getMnemonic(): Promise<string | null> {
     return this.onchain.getMnemonic();
   }
