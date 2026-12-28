@@ -94,7 +94,13 @@ import {
   type ReceiveEcashResult,
   type SendEcashResult,
 } from '../types/ecash.js';
-import { AttestationError, InsufficientFundsError, ScrupleError } from '../types/errors.js';
+import {
+  AttestationError,
+  InsufficientFundsError,
+  MintApiError,
+  NetworkError,
+  ScrupleError,
+} from '../types/errors.js';
 import { ScrupleMintClient } from './mint-client.js';
 import { deriveReceiveRequestId } from './prepared-receive.js';
 
@@ -1042,8 +1048,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
    *    prepared reservation pool, advance attested epochs strictly from verified ML-DSA-65 responses,
    *    reconcile any matching local non-spent input nullifiers ONLY after quorum-agreed padded
    *    `/v1/checkstate` confirms `SPENT` or `PRUNED` (never trusting unauthenticated
-   *    `receipt.inputNullifiers`, and skipping local spent mutation entirely when
-   *    `options.verifyOnline === false`), and deduplicate cleanly.
+   *    `receipt.inputNullifiers`, skipping local spent mutation entirely when
+   *    `options.verifyOnline === false`, and tolerating offline/unreachable guardians during this
+   *    auxiliary check by still crediting the verified received note while leaving matching local
+   *    notes untouched for later `EcashWallet.recoverPending()` reconciliation), and deduplicate
+   *    cleanly.
    *
    * **Threat-model disclosure (SIP-0002 §3.6 / §8.6):** The imported note's `secretHex` originated
    * in the prepared-receive store and remains its full bearer spend secret until the note is later
@@ -1194,7 +1203,11 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
       //    wallet state! Guardian ML-DSA-65 signatures do NOT cover `inputNullifiers` or
       //    `swapResponse.request_id`, so we NEVER mark a local note SPENT without quorum-agreed
       //    padded `/v1/checkstate` confirming `SPENT` or `PRUNED` (0 network calls when no local
-      //    note matches, and no mutation at all when `options?.verifyOnline === false`).
+      //    note matches, and no mutation at all when `options?.verifyOnline === false`). If the
+      //    federation is offline/unreachable during this auxiliary check (matching Rust
+      //    `scruple-mint`), still credit the ML-DSA-65 + Merkle-verified received note cleanly and
+      //    leave matching local notes untouched (`UNSPENT`) for later `EcashWallet.recoverPending()`
+      //    reconciliation.
       const claimedInputNfs = new Set(receipt.inputNullifiers.map((nf) => nf.toLowerCase()));
       const outNfLower = prim.nullifierHex.toLowerCase();
       const matchingLocalNotes = this.notes.filter((n) => {
@@ -1218,20 +1231,34 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
           taggedNfs.push({ nf: randomHex(32), real: false });
         }
         shuffleInPlace(taggedNfs);
-        const client = this.makeClient(rec.gatewayUrls);
-        const check = await client.checkStateQuorum(
-          receipt.inTreeId,
-          taggedNfs.map((t) => t.nf),
-          readQuorumSize(rec.info),
-        );
-        if (check.states.length !== taggedNfs.length) {
-          throw new AttestationError('Mint /v1/checkstate response length mismatch');
-        }
-        for (let i = 0; i < taggedNfs.length; i++) {
-          if (!taggedNfs[i]!.real) continue;
-          const st = check.states[i];
-          if (st === 'SPENT' || st === 'PRUNED') {
-            confirmedSpentNfs.add(taggedNfs[i]!.nf);
+        try {
+          const client = this.makeClient(rec.gatewayUrls);
+          const check = await client.checkStateQuorum(
+            receipt.inTreeId,
+            taggedNfs.map((t) => t.nf),
+            readQuorumSize(rec.info),
+          );
+          if (Array.isArray(check?.states) && check.states.length === taggedNfs.length) {
+            for (let i = 0; i < taggedNfs.length; i++) {
+              if (!taggedNfs[i]!.real) continue;
+              const st = check.states[i];
+              if (st === 'SPENT' || st === 'PRUNED') {
+                confirmedSpentNfs.add(taggedNfs[i]!.nf);
+              }
+            }
+          }
+        } catch (err) {
+          // Only tolerate offline/unreachable/quorum-unavailable errors on the auxiliary local-note
+          // `/v1/checkstate` check; the received note itself was already cryptographically verified
+          // above (HD secret, primitives, request_id, ML-DSA-65 swap + root, Merkle inclusion).
+          if (
+            !(
+              err instanceof NetworkError ||
+              err instanceof AttestationError ||
+              err instanceof MintApiError
+            )
+          ) {
+            throw err;
           }
         }
       }
@@ -3038,7 +3065,7 @@ export class EcashWallet extends TypedEventEmitter<EcashWalletEvents> {
         }
         const check = await client.checkStateQuorum(treeId, nfs, readQuorumSize(rec.info));
         for (let i = 0; i < group.length; i++) {
-          if (check.states[i] === 'SPENT') {
+          if (check.states[i] === 'SPENT' || check.states[i] === 'PRUNED') {
             group[i]!.state = 'SPENT';
             reconciledNotes++;
           } else if (check.states[i] === 'UNSPENT' && group[i]!.state === 'PENDING_SEND') {

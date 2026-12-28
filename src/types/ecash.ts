@@ -638,10 +638,15 @@ export interface ImportPreparedReceiveOptions {
    * - `undefined` (default): verifies the output note offline via M-of-N ML-DSA-65 attestations +
    *   Merkle path (0 network calls when no local note matches `receipt.inputNullifiers`), and ONLY
    *   queries quorum padded `/v1/checkstate` when `receipt.inputNullifiers` matches a local
-   *   non-spent note.
+   *   non-spent note. If the federation is offline/unreachable during that auxiliary check, the
+   *   ML-DSA-65-verified received note still imports cleanly without throwing, leaving matching
+   *   local notes untouched (`UNSPENT`) until reconciled later via
+   *   `EcashWallet.recoverPending(federationId)` (or `ScrupleWallet.syncAll()`).
    * - `false`: strictly offline import (0 network calls); never mutates existing local notes'
    *   spent state from unauthenticated `receipt.inputNullifiers` (reconcile later via
-   *   `recoverPending()`).
+   *   `EcashWallet.recoverPending(federationId)` — distinct from
+   *   `PreparedReceiveVault.recoverPending()`, which replays vault WAL entries — or via
+   *   `ScrupleWallet.syncAll()`).
    */
   verifyOnline?: boolean;
 }

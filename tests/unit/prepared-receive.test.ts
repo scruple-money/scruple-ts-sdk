@@ -1158,6 +1158,106 @@ describe('SIP-0002 Prepared Receive Secrets (Seedless Bearer Swap-on-Receipt, Is
     expect(wallet.getBalance(fedId)).toBe(259_997n); // 49,999 + 9,999 + 199,999 (no double-count!)
   });
 
+  it('imports verified receipt cleanly when offline even if inputNullifiers matches a local note, leaving local note UNSPENT until EcashWallet.recoverPending()', async () => {
+    const fedId = mint.fedInfo.federation_id;
+
+    let offline = false;
+    let offlineCheckstateAttempts = 0;
+    const toggleableFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (offline) {
+        if (url.endsWith('/v1/checkstate')) {
+          offlineCheckstateAttempts++;
+        }
+        throw new TypeError('fetch failed: simulated offline federation');
+      }
+      return globalThis.fetch(input, init);
+    };
+
+    const { wallet } = await EcashWallet.create({
+      network: 'testnet',
+      fetch: toggleableFetch,
+    });
+    await wallet.joinFederation(mint.baseUrl, { softBalanceCapGrains: 1_000_000n });
+
+    // Mint a local spendable note and self-spend it into the wallet's own locked prepared vault
+    // while the vault is online, producing a genuine receipt whose `inputNullifiers` matches the
+    // local `UNSPENT` note.
+    const q1 = await wallet.requestMintQuote(fedId, 120_000n);
+    const [localNote] = await wallet.claimMintQuote(fedId, q1.quote_id);
+    expect(localNote!.state).toBe('UNSPENT');
+
+    const bundle = await wallet.prepareReceiveSecrets(fedId, 2);
+    const vault = new PreparedReceiveVault(bundle);
+    const selfToken = await encodeEcashToken({
+      federationId: fedId,
+      gatewayUrl: mint.baseUrl,
+      notes: [
+        {
+          treeId: localNote!.treeId,
+          leafIndex: localNote!.leafIndex,
+          amount: localNote!.amount,
+          secretHex: localNote!.secretHex,
+        },
+      ],
+    });
+    const selfReceipt = await vault.receive(selfToken);
+    expect(selfReceipt.inputNullifiers).toEqual([localNote!.nullifierHex]);
+
+    // Take the wallet completely offline before importing!
+    offline = true;
+
+    // 1. Cryptographic verification failures MUST still fail hard while offline!
+    await expect(
+      wallet.importPreparedReceive({
+        ...selfReceipt,
+        merkleSiblingsHex: ['00'.repeat(32), ...selfReceipt.merkleSiblingsHex.slice(1)],
+      }),
+    ).rejects.toThrow(/Merkle inclusion proof/i);
+    await expect(
+      wallet.importPreparedReceive({
+        ...selfReceipt,
+        swapResponse: { ...selfReceipt.swapResponse, request_id: 'ff'.repeat(32) },
+      }),
+    ).rejects.toThrow(/request_id/i);
+    await expect(
+      wallet.importPreparedReceive({
+        ...selfReceipt,
+        note: { ...selfReceipt.note, secretHex: 'aa'.repeat(32) },
+      }),
+    ).rejects.toThrow(/HD derivation/i);
+
+    // 2. Explicit `verifyOnline: true` MUST still fail when offline (output inclusion check)!
+    await expect(
+      wallet.importPreparedReceive(selfReceipt, { verifyOnline: true }),
+    ).rejects.toThrow();
+
+    // 3. Default `importPreparedReceive(selfReceipt)` (without `verifyOnline: false`) attempts
+    //    the auxiliary `/v1/checkstate` check, tolerates the offline network error, credits the
+    //    ML-DSA-65 + Merkle-verified received note cleanly WITHOUT throwing, and leaves the
+    //    matching local note untouched (`UNSPENT`)!
+    offlineCheckstateAttempts = 0;
+    const imported = await wallet.importPreparedReceive(selfReceipt);
+    expect(offlineCheckstateAttempts).toBeGreaterThan(0);
+    expect(imported.alreadyImported).toBe(false);
+    expect(imported.note.amount).toBe(119_999n);
+    expect(
+      wallet.listNotes(fedId).find((n) => n.nullifierHex === localNote!.nullifierHex)?.state,
+    ).toBe('UNSPENT');
+    expect(
+      wallet.listNotes(fedId).find((n) => n.nullifierHex === selfReceipt.note.nullifierHex)?.state,
+    ).toBe('UNSPENT');
+
+    // 4. Once back online, `EcashWallet.recoverPending(fedId)` reconciles the spent local note!
+    offline = false;
+    const recSummary = await wallet.recoverPending(fedId);
+    expect(recSummary.reconciledNotes).toBe(1);
+    expect(
+      wallet.listNotes(fedId).find((n) => n.nullifierHex === localNote!.nullifierHex)?.state,
+    ).toBe('SPENT');
+    expect(wallet.getBalance(fedId)).toBe(119_999n);
+  });
+
   it('self-recovers pending WAL entries after restart without caller holding tokenStr (recoverPending) and supports safe abandonment (abandonPending)', async () => {
     const fedId = mint.fedInfo.federation_id;
     const treeId = mint.getActiveTreeId();
