@@ -20,9 +20,24 @@ export {
   type EcashWalletOptions,
 } from './wallet.js';
 export {
+  PreparedReceiveVault,
+  computeSwapBindDigest,
+  deriveReceiveRequestId,
+  deserializePreparedReceiveBundle,
+  preparedWalKey,
+  receiveWithPrepared,
+  serializePreparedReceiveBundle,
+  validatePreparedReceiveBundle,
+  type AbandonPendingWalOptions,
+  type PreparedReceiveOptions,
+  type PreparedReceiveVaultOptions,
+} from './prepared-receive.js';
+export {
+  DEFAULT_SOFT_BALANCE_CAP_GRAINS,
   LOCK_TAG_HTLC,
   LOCK_TAG_HTLC_SHA256,
   LOCK_TAG_P2PK,
+  MAX_PREPARED_RECEIVE_SECRETS,
   federationSupportsLockTag,
   getSupportedLockTags,
   lockDescriptorTag,
